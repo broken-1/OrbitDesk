@@ -1,0 +1,483 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Web.Script.Serialization;
+using Map = System.Collections.Generic.Dictionary<string,object>;
+
+namespace Orbit {
+    enum Mood { Sleep, Busy, Wait, Done, Error }
+
+    class Job {
+        public string Id, Name, Status, FileName;
+        public long Start, End, Updated;
+        public bool Active { get { return Status == "inProgress"; } }
+        public Mood Mood {
+            get {
+                if (Active) return Waiting ? Mood.Wait : Mood.Busy;
+                if (Status == "failed") return Mood.Error;
+                if (Status == "completed") return Mood.Done;
+                return Mood.Sleep;
+            }
+        }
+        public bool Waiting;
+        public string Label {
+            get {
+                if (Status == "idle") return "空闲";
+                if (Status == "interrupted") return "已中断";
+                return Snapshot.Labels[(int)Mood];
+            }
+        }
+    }
+
+    class Snapshot {
+        public static readonly string[] Labels = { "空闲中", "工作中", "等待你", "已完成", "出错了" };
+        public Job[] Jobs = new Job[0];
+        public bool Connected;
+        public int Running { get { return Jobs.Count(j => j.Active); } }
+        public Mood Face {
+            get {
+                if (Jobs.Length == 0 || !Connected) return Mood.Sleep;
+                Job item = Jobs[0];
+                if (item.Active) return item.Mood;
+                long age = Clock.Now - item.End;
+                return age < (item.Mood == Mood.Error ? 120 : 30) ? item.Mood : Mood.Sleep;
+            }
+        }
+    }
+
+    static class Clock {
+        public static long Now { get { return DateTimeOffset.UtcNow.ToUnixTimeSeconds(); } }
+    }
+
+    // The OS ships a SQLite reader. Open both Codex indexes strictly read-only.
+    sealed class Store : IDisposable {
+        [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl)]
+        static extern int sqlite3_open_v2(byte[] path, out IntPtr db, int flags, IntPtr vfs);
+        [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl)]
+        static extern int sqlite3_close(IntPtr db);
+        [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl, CharSet=CharSet.Unicode, ExactSpelling=true)]
+        static extern int sqlite3_prepare16_v2(IntPtr db,string sql,int bytes,out IntPtr stmt,IntPtr tail);
+        [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl)]
+        static extern int sqlite3_step(IntPtr stmt);
+        [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl)]
+        static extern IntPtr sqlite3_column_text16(IntPtr stmt,int index);
+        [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl)]
+        static extern int sqlite3_finalize(IntPtr stmt);
+        [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl)]
+        static extern int sqlite3_busy_timeout(IntPtr db,int ms);
+        IntPtr db;
+        public Store(string path) {
+            if (sqlite3_open_v2(Encoding.UTF8.GetBytes(path+"\0"),out db,1,IntPtr.Zero)!=0) {
+                Dispose();
+                throw new IOException("无法打开会话索引");
+            }
+            sqlite3_busy_timeout(db,400);
+        }
+        public void Dispose() { if(db!=IntPtr.Zero) sqlite3_close(db); db=IntPtr.Zero; }
+        public IEnumerable<string[]> Query(string sql,int columns) {
+            IntPtr stmt;
+            if(sqlite3_prepare16_v2(db,sql,-1,out stmt,IntPtr.Zero)!=0) throw new IOException("索引版本不匹配");
+            try {
+                int result;
+                while((result=sqlite3_step(stmt))==100) {
+                    string[] row=new string[columns];
+                    for(int i=0;i<columns;i++) row[i]=Marshal.PtrToStringUni(sqlite3_column_text16(stmt,i)) ?? "";
+                    yield return row;
+                }
+                if(result!=101) throw new IOException("会话索引忙");
+            } finally { sqlite3_finalize(stmt); }
+        }
+    }
+
+    sealed class AgentState {
+        public readonly bool IsAg;
+        public Snapshot Data=new Snapshot();
+        public Quota Amount;
+        public DateTime LoginStamp;
+        public long NextRefresh;
+        public bool Refreshing;
+        public int Failures;
+        Mood lastMood;
+        public double ChangedAt;
+        public double CompletedAt=double.NegativeInfinity;
+        public bool Exhausted {
+            get {
+                if(Amount==null || Data.Face!=Mood.Sleep) return false;
+                var limits=Amount.Windows.Where(m=>m.Valid).ToList();
+                if(!IsAg) return limits.Any(m=>m.Left<=0);
+                return limits.Count>0 && limits.GroupBy(m=>m.Group).All(group=>group.Any(m=>m.Left<=0));
+            }
+        }
+        public void Update(Snapshot next,double now) {
+            if(next.Face!=lastMood || !Data.Connected) ChangedAt=now;
+            lastMood=next.Face;
+            if(Data.Connected && Data.Jobs.Any(old=>old.Active &&
+                next.Jobs.Any(job=>job.Id==old.Id && job.Status=="completed" && job.End>=old.Start)))
+                CompletedAt=now;
+            Data=next;
+        }
+        public AgentState(bool ag) { IsAg=ag; }
+        public string Name { get { return IsAg?"Antigravity":"Codex"; } }
+        public string Summary {
+            get { return Name+" · "+(Data.Connected?Snapshot.Labels[(int)Data.Face]+" "+Data.Running:"未连接"); }
+        }
+        public void CheckLogin() {
+            var stamp=IsAg?Directory.GetLastWriteTimeUtc(Antigravity.DaemonPath)
+                :File.GetLastWriteTimeUtc(Path.Combine(Observer.Home,"auth.json"));
+            if(stamp==LoginStamp) return;
+            LoginStamp=stamp;
+            Amount=null;
+            NextRefresh=0;
+        }
+    }
+
+    class Meter {
+        public string Group,Period;
+        public int Minutes;
+        public string Label {
+            get {
+                if(Minutes<=0) return string.IsNullOrEmpty(Period)?"额度":Period;
+                if(Minutes%1440==0) return Minutes/1440+"d";
+                if(Minutes%60==0) return Minutes/60+"h";
+                return Minutes+"m";
+            }
+        }
+        public double Left;
+        public long Reset;
+        public bool Valid { get { return Reset==0 || Reset>Clock.Now; } }
+        public string Percent { get { return Valid ? Left.ToString("0")+"%" : "—"; } }
+        public string Countdown {
+            get {
+                long delta=Reset-Clock.Now;
+                if(Reset==0) return "重置时间未知";
+                if(delta<=0) return "等待更新";
+                TimeSpan t=TimeSpan.FromMinutes(Math.Ceiling(delta/60.0));
+                if(t.Days>0) return t.Days+" 天 "+t.Hours+" 小时";
+                return t.Hours+" 小时 "+t.Minutes+" 分";
+            }
+        }
+    }
+
+    class Quota {
+        public readonly List<Meter> Windows=new List<Meter>();
+        public long Time;
+        public string Plan, Message;
+        public static object Get(Map m,string key) { object v; return m!=null && m.TryGetValue(key,out v) ? v : null; }
+
+        public static Quota Parse(Map result,string plan) {
+            var limits=Get(result,"rateLimitsByLimitId") as Map;
+            var data=Get(limits,"codex") as Map ?? Get(result,"rateLimits") as Map;
+            var q=new Quota { Time=Clock.Now, Plan=Convert.ToString(Get(data,"planType") ?? plan) };
+            foreach(string name in new[]{"primary","secondary"}) {
+                var part=Get(data,name) as Map;
+                object used=Get(part,"usedPercent") ?? Get(part,"used_percent");
+                if(used==null) continue;
+                long reset=Convert.ToInt64(Get(part,"resetsAt") ?? Get(part,"resets_at"));
+                q.Windows.Add(new Meter {
+                    Minutes=Convert.ToInt32(Get(part,"windowDurationMins") ?? Get(part,"window_minutes")),
+                    Left=Math.Max(0,Math.Min(100,100-Convert.ToDouble(used))),
+                    Reset=reset>0 && reset<=253402300799 ? reset : 0
+                });
+            }
+            q.Windows.Sort((a,b)=>a.Minutes.CompareTo(b.Minutes));
+            if(q.Windows.Count==0) q.Message="未返回额度数据";
+            return q;
+        }
+        static string Executable() {
+            // Resolve the Store version even when launched outside the Codex terminal.
+            foreach(string name in new[]{"ChatGPT","codex"}) {
+                foreach(var process in Process.GetProcessesByName(name)) {
+                    using(process) {
+                        try {
+                            string location=process.MainModule.FileName;
+                            string candidate=name=="codex"? location : Path.Combine(Path.GetDirectoryName(location),"resources","codex.exe");
+                            if(File.Exists(candidate)) return candidate;
+                        } catch (System.ComponentModel.Win32Exception) {} catch(InvalidOperationException) {}
+                    }
+                }
+            }
+            var dirs=(Environment.GetEnvironmentVariable("PATH")??"").Split(';');
+            foreach(string folder in dirs) {
+                if(!Path.IsPathRooted(folder)) continue;
+                string file=Path.Combine(folder,"codex.exe");
+                if(File.Exists(file)) return file;
+            }
+            string root=Environment.ExpandEnvironmentVariables(@"%LOCALAPPDATA%\OpenAI\Codex\bin");
+            return Directory.Exists(root) ? Directory.GetFiles(root,"codex.exe",SearchOption.AllDirectories).OrderByDescending(File.GetLastWriteTimeUtc).FirstOrDefault() : null;
+        }
+        public static Quota Fetch() {
+            string file=Executable();
+            if(file==null) return null;
+            var start=new ProcessStartInfo(file,"app-server --stdio") {
+                UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,
+                RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=Encoding.UTF8,
+                WorkingDirectory=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
+            };
+            using(var process=Process.Start(start)) {
+                try {
+                    process.BeginErrorReadLine();
+                    var input=process.StandardInput;
+                    input.AutoFlush=true;
+                    input.WriteLine(@"{""id"":1,""method"":""initialize"",""params"":{""clientInfo"":{""name"":""OrbitDesk"",""version"":""1.0""}}}");
+                    var timer=Stopwatch.StartNew();
+                    var parser=new JavaScriptSerializer();
+                    string plan="";
+                    while(timer.ElapsedMilliseconds<15000) {
+                        var line=process.StandardOutput.ReadLineAsync();
+                        if(!line.Wait(15000-(int)Math.Min(14999,timer.ElapsedMilliseconds)) || line.Result==null) break;
+                        var response=parser.Deserialize<Map>(line.Result);
+                        int id=Convert.ToInt32(Get(response,"id"));
+                        if(id==1) {
+                            input.WriteLine(@"{""method"":""initialized""}");
+                            input.WriteLine(@"{""id"":2,""method"":""account/read"",""params"":{""refreshToken"":false}}");
+                        }
+                        if(id==2) {
+                            var info=Get(response,"result") as Map;
+                            var account=Get(info,"account") as Map;
+                            if(info!=null && account==null) return new Quota { Message="请登录 Codex" };
+                            if(Convert.ToString(Get(account,"type"))=="apiKey")
+                                return new Quota { Message="API 密钥登录无订阅额度" };
+                            plan=Convert.ToString(Get(account,"planType"));
+                            input.WriteLine(@"{""id"":3,""method"":""account/rateLimits/read"",""params"":{}}");
+                        }
+                        if(id==3) {
+                            var result=Get(response,"result") as Map;
+                            if(result==null) return new Quota { Plan=plan, Message="额度查询失败 · F5 重试" };
+                            return Parse(result,plan);
+                        }
+                    }
+                    return null;
+                } finally {
+                    try { process.StandardInput.Close(); } catch(IOException) {}
+                    if(!process.WaitForExit(1800)) process.Kill();
+                }
+            }
+        }
+    }
+
+    static class Antigravity {
+        public static readonly string Database=Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            ".gemini","antigravity","conversation_summaries.db");
+
+        public static Quota ParseQuota(Map result) {
+            var quota=new Quota { Time=Clock.Now };
+            var response=Quota.Get(result,"response") as Map ?? result;
+            var groups=Quota.Get(response,"groups") as System.Collections.IEnumerable ?? new object[0];
+            foreach(var group in groups.OfType<Map>()) {
+                string name=Convert.ToString(Quota.Get(group,"displayName"));
+                var buckets=Quota.Get(group,"buckets") as System.Collections.IEnumerable ?? new object[0];
+                foreach(var bucket in buckets.OfType<Map>()) {
+                    var fraction=Quota.Get(bucket,"remainingFraction");
+                    if(fraction==null) continue;
+                    string period=Convert.ToString(Quota.Get(bucket,"window")).ToLowerInvariant();
+                    int minutes=0;
+                    switch(period) {
+                        case "weekly": minutes=10080; break;
+                        case "daily": minutes=1440; break;
+                        case "hourly": minutes=60; break;
+                        case "five_hour": case "five_hourly": minutes=300; break;
+                    }
+                    DateTimeOffset reset;
+                    DateTimeOffset.TryParse(Convert.ToString(Quota.Get(bucket,"resetTime")),out reset);
+                    quota.Windows.Add(new Meter {
+                        Group=Regex.Replace(name," Models$",""), Period=period, Minutes=minutes,
+                        Left=Math.Max(0,Math.Min(100,100*Convert.ToDouble(fraction))),
+                        Reset=reset==default(DateTimeOffset)?0:reset.ToUnixTimeSeconds()
+                    });
+                }
+            }
+            if(quota.Windows.Count==0) quota.Message="未返回额度数据";
+            return quota;
+        }
+
+        public static readonly string DaemonPath=Path.Combine(Path.GetDirectoryName(Database),"daemon");
+        public static Quota FetchQuota() {
+            var directory=new DirectoryInfo(DaemonPath);
+            var parser=new JavaScriptSerializer();
+            var servers=new HashSet<int>();
+            foreach(var process in Process.GetProcessesByName("language_server")) {
+                using(process) {
+                    try {
+                        if(process.MainModule.FileName.EndsWith(@"\antigravity\resources\bin\language_server.exe",
+                            StringComparison.OrdinalIgnoreCase)) servers.Add(process.Id);
+                    } catch(InvalidOperationException) {} catch(System.ComponentModel.Win32Exception) {}
+                }
+            }
+            if(servers.Count==0 || !directory.Exists) return null;
+            foreach(var file in directory.GetFiles("hub_*.json").OrderByDescending(f=>f.LastWriteTimeUtc)) {
+                Map hub;
+                try { hub=parser.Deserialize<Map>(File.ReadAllText(file.FullName)); }
+                catch(IOException) { continue; }
+                catch(ArgumentException) { continue; }
+                int pid,port;
+                if(!int.TryParse(Convert.ToString(Quota.Get(hub,"pid")),out pid) || !servers.Contains(pid)) continue;
+                if(!int.TryParse(Convert.ToString(Quota.Get(hub,"httpPort")),out port) || port<1 || port>65535) continue;
+                var request=WebRequest.CreateHttp("http://127.0.0.1:"+port+
+                    "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary");
+                request.Proxy=null;
+                request.AllowAutoRedirect=false;
+                request.Timeout=request.ReadWriteTimeout=6000;
+                request.Method="POST";
+                request.ContentType="application/json";
+                request.Headers["Connect-Protocol-Version"]="1";
+                request.Headers["X-Codeium-Csrf-Token"]=Convert.ToString(Quota.Get(hub,"csrfToken"));
+                request.ContentLength=2;
+                using(var body=request.GetRequestStream()) body.Write(Encoding.UTF8.GetBytes("{}"),0,2);
+                using(var reply=request.GetResponse())
+                using(var reader=new StreamReader(reply.GetResponseStream()))
+                    return ParseQuota(parser.Deserialize<Map>(reader.ReadToEnd()));
+            }
+            return null;
+        }
+
+        // An idle record alone does not tell us whether the task just finished.
+        public static void TrackCompletion(Snapshot previous,Snapshot current) {
+            foreach(var job in current.Jobs.Where(j=>j.Status=="idle")) {
+                var last=previous.Jobs.FirstOrDefault(j=>j.Id==job.Id);
+                if(last==null) continue;
+                if(last.Active || (last.Status=="completed" && last.Updated==job.Updated)) {
+                    job.Status="completed";
+                    job.End=last.Active?Clock.Now:last.End;
+                }
+            }
+        }
+        public static Snapshot Read(string path) {
+            const string sql=@"SELECT conversation_id,title,status,not_fully_idle,killed,
+                strftime('%s',last_modified_time),strftime('%s',last_user_input_time)
+                FROM conversation_summaries WHERE coalesce(nesting_depth,0)=0
+                ORDER BY last_modified_time DESC LIMIT 100";
+            var jobs=new List<Job>();
+            using(var db=new Store(path)) {
+                foreach(var row in db.Query(sql,7)) {
+                    long updated,start;
+                    if(!long.TryParse(row[5],out updated) || Clock.Now-updated>=86400) continue;
+                    long.TryParse(row[6],out start);
+                    string status=row[2].ToUpperInvariant();
+                    bool waiting=status.Contains("WAITING") || status.Contains("APPROVAL") || status.Contains("NEEDS_INPUT");
+                    bool running=waiting || status.EndsWith("_RUNNING") || status.EndsWith("_QUEUED") || row[3]=="1";
+                    bool failed=status.Contains("ERROR") || status.Contains("FAILED");
+                    bool stopped=row[4]=="1" || status.Contains("CANCEL") || status.Contains("INTERRUPT");
+                    string title=Regex.Replace(row[1],@"\s+"," ").Trim();
+                    var job=new Job {
+                        Id=row[0], Name=title.Length==0?"Antigravity 会话":title,
+                        Updated=updated, Start=start, End=updated,
+                        Status=stopped?"interrupted":failed?"failed":running?"inProgress":"idle"
+                    };
+                    job.Waiting=job.Active && waiting;
+                    jobs.Add(job);
+                }
+            }
+            return new Snapshot { Connected=true, Jobs=jobs.OrderByDescending(j=>j.Waiting)
+                .ThenByDescending(j=>j.Active).ThenByDescending(j=>j.Updated).ToArray() };
+        }
+    }
+
+    class Observer {
+        readonly string home;
+        public Observer(string root) { home=root; }
+        public static string Home { get { return Environment.GetEnvironmentVariable("CODEX_HOME") ??
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".codex"); } }
+        static long Number(string s) { long v; return long.TryParse(s,out v)?v:0; }
+        class Tail {
+            public long Size=-1;
+            public bool Waiting;
+        }
+        readonly Dictionary<string,Tail> tails=new Dictionary<string,Tail>();
+        static readonly Regex waitCall=new Regex(@"""name""\s*:\s*""(?:[^""]*\.)?(?:request_user_input|request_user_input_async|ask_user|request_permissions)""");
+        static readonly Regex waitEvent=new Regex(@"^(\w+_approval_request|request_user_input|request_permissions|approval_required|waiting_for_input|waiting_for_approval)$");
+        static readonly Regex resolved=new Regex(@"^(task_complete|turn_aborted|task_started|user_message|user_input_response|approval_response|request_user_input_response|exec_command_begin|exec_command_end|agent_message)$");
+        // Only complete records at the end of an active rollout, never saved chat text.
+        static void ReadTail(Job j,Tail cache) {
+            using(var stream=new FileStream(j.FileName,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)) {
+                long len=stream.Length;
+                if(cache.Size==len) return;
+                long offset=Math.Max(0,len-384*1024);
+                stream.Position=offset;
+                var serializer=new JavaScriptSerializer();
+                bool wait=false;
+                var requests=new HashSet<string>();
+                using(var reader=new StreamReader(stream,Encoding.UTF8)) {
+                    if(offset!=0) reader.ReadLine();
+                    string line;
+                    while((line=reader.ReadLine())!=null) {
+                        if(line.Length>100000 || !line.EndsWith("}")) continue;
+                        string header=line.Substring(0,Math.Min(line.Length,180));
+                        if(!header.Contains("event_msg") && !header.Contains("response_item")) continue;
+                        try {
+                            var row=serializer.Deserialize<Map>(line);
+                            var payload=Quota.Get(row,"payload") as Map;
+                            string type=Convert.ToString(Quota.Get(payload,"type"));
+                            if(waitEvent.IsMatch(type)) wait=true;
+                            else if(resolved.IsMatch(type)) { wait=false; requests.Clear(); }
+                            else if(type=="function_call" || type=="custom_tool_call") {
+                                string input=Convert.ToString(Quota.Get(payload,"input"));
+                                if(waitCall.IsMatch(line) || Regex.IsMatch(input,@"\b(?:request_user_input_async|request_user_input|ask_user)\s*\("))
+                                    requests.Add(Convert.ToString(Quota.Get(payload,"call_id")));
+                            } else if(type=="function_call_output" || type=="custom_tool_call_output") {
+                                requests.Remove(Convert.ToString(Quota.Get(payload,"call_id")));
+                                wait=false;
+                            }
+                        } catch(ArgumentException) {} catch(InvalidOperationException) {}
+                    }
+                }
+                cache.Waiting=wait || requests.Count>0;
+                cache.Size=len;
+            }
+        }
+        public Snapshot Read() {
+            var jobs=new Dictionary<string,Job>();
+            using(var state=new Store(Path.Combine(home,"state_5.sqlite"))) {
+                const string sql=@"SELECT id,coalesce(nullif(name,''),substr(title,1,72)),updated_at,rollout_path
+                  FROM threads WHERE archived=0 AND coalesce(thread_source,'user') IN ('user','cli','vscode')
+                  ORDER BY updated_at DESC LIMIT 64";
+                foreach(string[] row in state.Query(sql,4)) {
+                    string title=Regex.Replace(row[1],@"\s+"," ").Trim();
+                    jobs[row[0]]=new Job { Id=row[0],Name=title.Length>0?title:"Codex 会话", Updated=Number(row[2]), FileName=row[3] };
+                }
+            }
+            using(var history=new Store(Path.Combine(home,"thread_history_1.sqlite"))) {
+                // One indexed lookup per thread avoids scanning conversation bodies.
+                var ids=jobs.Keys.Where(id=>Regex.IsMatch(id,@"^[a-f0-9-]{36}$")).ToList();
+                if(ids.Count==0) return new Snapshot { Connected=true };
+                string sql=string.Join(" UNION ALL ",ids.Select(id=>
+                    "SELECT * FROM (SELECT thread_id,status,started_at,completed_at FROM thread_turns WHERE thread_id='"
+                    +id+"' ORDER BY rollout_ordinal DESC LIMIT 1)"));
+                foreach(string[] row in history.Query(sql,4)) {
+                    Job j=jobs[row[0]];
+                    j.Status=row[1]; j.Start=Number(row[2]); j.End=Number(row[3]);
+                    if(j.End==0 && !j.Active) j.End=j.Updated;
+                }
+            }
+            long now=Clock.Now;
+            var recent=jobs.Values.Where(j=>j.Status!=null && (j.Active?now-j.Updated<86400:now-j.End<86400))
+                .OrderByDescending(j=>j.Updated).ToList();
+            foreach(var j in recent.Where((j,i)=>i<3 || j.Active)) {
+                if(!File.Exists(j.FileName)) continue;
+                Tail tail;
+                if(!tails.TryGetValue(j.Id,out tail)) tails[j.Id]=tail=new Tail();
+                try {
+                    ReadTail(j,tail);
+                    j.Waiting=j.Active && tail.Waiting;
+                } catch(IOException) {} catch(UnauthorizedAccessException) {}
+            }
+            foreach(string old in tails.Keys.Except(recent.Select(j=>j.Id)).ToList()) tails.Remove(old);
+            var visible=recent.Where(j=>!j.Active || now-j.Updated<1200 || j.Waiting || WriterPresent(j.Id));
+            return new Snapshot { Connected=true, Jobs=visible.OrderByDescending(j=>j.Waiting).ThenByDescending(j=>j.Active)
+                .ThenByDescending(j=>j.Active ? j.Start : j.End).ToArray() };
+        }
+        bool WriterPresent(string id) {
+            string path=Path.Combine(home,"thread-writer-locks",id+".lock");
+            if(!File.Exists(path)) return false;
+            try { using(var handle=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.None)) return false; }
+            catch(IOException) { return true; } catch(UnauthorizedAccessException) { return false; }
+        }
+    }
+}
