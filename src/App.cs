@@ -56,7 +56,74 @@ namespace Orbit {
         readonly DispatcherTimer idle=new DispatcherTimer { Interval=TimeSpan.FromSeconds(10) };
         Point origin,lastDrag;
         ContextMenu menu;
-        readonly ToolTip details=new ToolTip { MaxWidth=420, FontSize=13 };
+        readonly System.Windows.Controls.Primitives.Popup details=new System.Windows.Controls.Primitives.Popup {
+            AllowsTransparency=true, StaysOpen=true, Focusable=false
+        };
+        readonly TextBlock detailText=new TextBlock {
+            TextWrapping=TextWrapping.Wrap, Foreground=Brushes.White, FontSize=13,
+            LineHeight=20, MaxWidth=310, FontFamily=new FontFamily("Microsoft YaHei UI")
+        };
+        readonly ScrollViewer detailScroll=new ScrollViewer {
+            MaxHeight=280, VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled
+        };
+        readonly DispatcherTimer hoverTimer=new DispatcherTimer { Interval=TimeSpan.FromMilliseconds(100) };
+        int hoverTicks;
+        string hoverKey,pendingKey;
+        int pendingTicks;
+        void CloseDetail() {
+            details.IsOpen=false;
+            hoverTicks=0;
+            hoverKey=pendingKey=null;
+            pendingTicks=0;
+        }
+        void CheckHover() {
+            if(!IsVisible || moving || IsMouseCaptured || view.Folded || (menu!=null && menu.IsOpen)) {
+                CloseDetail();
+                hoverTimer.Stop();
+                return;
+            }
+            if(!IsMouseOver) {
+                if(details.IsOpen && details.Child.IsMouseOver) {
+                    hoverTicks=0;
+                    return;
+                }
+                if(++hoverTicks<3 && details.IsOpen) return;
+                CloseDetail();
+                hoverTimer.Stop();
+                ScheduleFold();
+                ResetIdle();
+                return;
+            }
+            if(details.IsOpen && view.Page!=0 && !idle.IsEnabled) ResetIdle();
+            Point pos=Mouse.GetPosition(view);
+            var point=new Point(pos.X*300/Width,pos.Y*300/Height);
+            string text=view.Detail(point);
+            if(string.IsNullOrEmpty(text)) {
+                if(details.IsOpen && view.Page==0 && point.Y>215 && ++hoverTicks<4) return;
+                CloseDetail();
+                return;
+            }
+            string key=text.Split('\n')[0]+(point.Y>=216 && view.Page==0?"-limit":"");
+            if(details.IsOpen && view.Page==0 && key!=hoverKey && point.Y>=216) {
+                if(pendingKey!=key) { pendingKey=key; pendingTicks=0; }
+                if(++pendingTicks<3) return;
+            }
+            pendingKey=null;
+            if(key!=hoverKey) {
+                hoverKey=key;
+                hoverTicks=0;
+                detailScroll.ScrollToTop();
+            }
+            if(!details.IsOpen && ++hoverTicks<4) return;
+            hoverTicks=0;
+            if(detailText.Text!=text) detailText.Text=text;
+            if(!details.IsOpen) {
+                details.Placement=view.Page==0?System.Windows.Controls.Primitives.PlacementMode.Bottom:
+                    System.Windows.Controls.Primitives.PlacementMode.Right;
+                details.IsOpen=true;
+            }
+        }
 
         public Widget(EventWaitHandle signal) {
             wake=signal;
@@ -80,24 +147,28 @@ namespace Orbit {
             PreviewMouseMove+=(o,e)=>ResetIdle();
             MouseEnter+=(o,e)=> {
                 Expand();
-                view.PauseTitles(true);
+                hoverTimer.Start();
             };
             MouseLeave+=(o,e)=> {
-                view.PauseTitles(false);
+                view.Hover(null);
                 ScheduleFold();
             };
             foldTimer.Tick+=(o,e)=> {
                 foldTimer.Stop();
                 if(IsVisible && !IsMouseOver && !IsMouseCaptured && !moving && (menu==null || !menu.IsOpen)) Fold();
             };
-            view.ToolTip=details;
-            ToolTipService.SetInitialShowDelay(view,650);
-            view.ToolTipOpening+=(o,e)=> {
-                Point p=Mouse.GetPosition(view);
-                string text=view.Detail(new Point(p.X*300/Width,p.Y*300/Height));
-                e.Handled=text==null;
-                details.Content=new TextBlock { Text=text, TextWrapping=TextWrapping.Wrap, MaxWidth=380 };
+            details.PlacementTarget=view;
+            detailScroll.Content=detailText;
+            details.Child=new Border {
+                Background=new SolidColorBrush(Color.FromRgb(22,26,40)),
+                BorderBrush=new SolidColorBrush(Color.FromRgb(67,78,103)),
+                BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(12),
+                Padding=new Thickness(13,10,13,10),Child=detailScroll
             };
+            details.Child.MouseEnter+=(o,e)=>{ foldTimer.Stop(); idle.Stop(); };
+            hoverTimer.Tick+=(o,e)=>CheckHover();
+            PreviewMouseMove+=(o,e)=>{ if(!hoverTimer.IsEnabled) hoverTimer.Start(); };
+            PreviewMouseDown+=(o,e)=>CloseDetail();
             Width=Height=Math.Max(200,Math.Min(520,settings.Size));
             view.Tiles=new[]{0,1,2,4}.Contains(settings.Tiles)?settings.Tiles:0;
             Rect desktop=new Rect(SystemParameters.VirtualScreenLeft,SystemParameters.VirtualScreenTop,
@@ -115,7 +186,7 @@ namespace Orbit {
             listener=ThreadPool.RegisterWaitForSingleObject(wake,(o,b)=>Dispatcher.BeginInvoke(new Action(Reveal)),null,-1,false);
             frame.Interval=TimeSpan.FromMilliseconds(40);
             frame.Tick+=(o,e)=> {
-                int ms=view.Folded?200:view.IsClock || view.Dual && view.Page==0?40:view.Page==1?850:view.Page==2 && view.Count==4?480:
+                int ms=view.Folded?200:view.ShowingClock || view.Dual && view.Page==0?40:view.Page==1?850:view.Page==2 && view.Count==4?480:
                     view.Data.Face==Mood.Sleep ? 95:39;
                 if(elapsed.ElapsedMilliseconds-lastFrame>=ms) Render();
             };
@@ -128,6 +199,7 @@ namespace Orbit {
             Closed+=(o,e)=> {
                 closed=true;
                 listener.Unregister(null);
+                hoverTimer.Stop(); CloseDetail();
                 foldTimer.Stop(); poll.Stop(); frame.Stop(); resetHint.Stop(); idle.Stop();
                 tray.Visible=false; tray.Dispose();
                 Save();
@@ -243,8 +315,8 @@ namespace Orbit {
             view.Seconds=elapsed.Elapsed.TotalSeconds;
             if(IsMouseOver && !view.Folded) {
                 Point pointer=Mouse.GetPosition(this);
-                view.Pointer=new Point(pointer.X*300/Width,pointer.Y*300/Height);
-            } else view.Pointer=null;
+                view.Hover(new Point(pointer.X*300/Width,pointer.Y*300/Height));
+            } else view.Hover(null);
             view.InvalidateVisual();
         }
         void Message(string text) {
@@ -258,7 +330,6 @@ namespace Orbit {
             view.FocusAg=mode==AgentMode.Antigravity;
             if(mode!=AgentMode.Both && mode!=AgentMode.Codex) view.Codex=new AgentState(false);
             if(mode!=AgentMode.Both && mode!=AgentMode.Antigravity) view.Gravity=new AgentState(true);
-            Topmost=!view.IsClock && settings.Pinned;
             Title="星团 · "+view.Agent;
             if(menu!=null) menu.IsOpen=false;
             SwitchTo(0);
@@ -332,8 +403,9 @@ namespace Orbit {
                 idle.Start();
         }
         void SwitchTo(int page) {
-            details.IsOpen=false;
+            CloseDetail();
             view.Page=page;
+            Topmost=!view.ShowingClock && settings.Pinned;
             view.Hint="";
             view.Offset=0;
             view.QuotaPage=0;
@@ -342,13 +414,17 @@ namespace Orbit {
         }
         void Switch(int direction) {
             if(view.IsClock) return;
+            CloseDetail();
             if(view.Page==2 && view.Offset+direction>=0 && view.Offset+direction<view.Pages) {
                 view.Offset+=direction; Render();
             } else if(view.Page==1 && view.QuotaPage+direction>=0 && view.QuotaPage+direction<view.QuotaPages) {
                 view.QuotaPage+=direction;
                 Render();
             }
-            else SwitchTo((view.Page+direction+3)%3);
+            else {
+                int next=view.Page+direction;
+                SwitchTo(next<Display.FirstPage?2:next>2?Display.FirstPage:next);
+            }
         }
         protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e) {
             base.OnMouseLeftButtonDown(e);
@@ -376,19 +452,18 @@ namespace Orbit {
             if(moving) return;
             var p=e.GetPosition(this);
             double x=p.X*300/ActualWidth, y=p.Y*300/ActualHeight;
-            if(y<60 && x>228) { OpenMenu(); return; }
             if(view.IsClock) return;
-            if(y>250 && Math.Abs(x-150)<=36) { SwitchTo(x<140?0:x<160?1:2); return; }
+            if(y>250 && Math.Abs(x-150)<=40) {
+                int slot=(int)Math.Floor((x-Display.FirstDot+10)/20);
+                SwitchTo(Math.Max(Display.FirstPage,Math.Min(2,Display.FirstPage+slot)));
+                return;
+            }
+            if(view.ShowingClock) { SwitchTo(0); return; }
             if(view.Dual && view.Page==0) {
                 view.FocusAg=x>=150;
                 if(y>=211) SwitchTo(1);
                 else if(y>=157) SwitchTo(2);
                 else OpenAgent();
-                return;
-            }
-            if(view.Dual && y<60 && x<213) {
-                view.FocusAg=!view.FocusAg;
-                SwitchTo(view.Page);
                 return;
             }
             if(y>228 && ((view.Page==2 && view.Pages>1) || (view.Page==1 && view.QuotaPages>1))) { Switch(x<150?-1:1); return; }
@@ -454,6 +529,7 @@ namespace Orbit {
             },enabled);
         }
         void OpenMenu() {
+            CloseDetail();
             if(menu!=null && menu.IsOpen) return;
             menu=new ContextMenu { FontFamily=new FontFamily("Microsoft YaHei UI"),FontSize=13,
                 Placement=System.Windows.Controls.Primitives.PlacementMode.MousePoint };
@@ -476,7 +552,7 @@ namespace Orbit {
                 sizes.Items.Add(ActionItem(n+" × "+n,()=>Resize(n),(view.Folded?expanded.Width:Width)==n));
             }
             menu.Items.Add(sizes);
-            if(!view.IsClock) {
+            if(!view.ShowingClock) {
                 menu.Items.Add(ActionItem("窗口置顶",()=>{
                     settings.Pinned=!settings.Pinned;
                     Topmost=settings.Pinned;
@@ -512,6 +588,7 @@ namespace Orbit {
         // Windows enumerates top-level windows in Z order, even after focus moves to the widget.
         static IntPtr First(bool? filter,out AgentMode mode) {
             var agents=new System.Collections.Generic.Dictionary<int,bool>();
+            AgentMode found=AgentMode.Clock;
             foreach(string name in new[]{"Antigravity","ChatGPT","Codex"}) {
                 bool isAg=name=="Antigravity";
                 if(filter.HasValue && filter.Value!=isAg) continue;
@@ -519,15 +596,18 @@ namespace Orbit {
                     using(process) {
                         try {
                             if(name=="Codex" && process.MainWindowHandle==IntPtr.Zero) continue;
-                            if(name=="ChatGPT" && process.MainModule.FileName.IndexOf(@"OpenAI.Codex_",
-                                StringComparison.OrdinalIgnoreCase)<0) continue;
+                            if(name=="ChatGPT") {
+                                string path=process.MainModule.FileName;
+                                if(path.IndexOf(@"\OpenAI.Codex_",StringComparison.OrdinalIgnoreCase)<0) continue;
+                                // The packaged desktop app can keep working after its last window closes.
+                                found|=AgentMode.Codex;
+                            }
                             agents[process.Id]=isAg;
                         } catch(InvalidOperationException) {} catch(System.ComponentModel.Win32Exception) {}
                     }
                 }
             }
             IntPtr result=IntPtr.Zero;
-            AgentMode found=AgentMode.Clock;
             if(agents.Count>0) EnumWindows((hwnd,context)=>{
                 int id;
                 GetWindowThreadProcessId(hwnd,out id);

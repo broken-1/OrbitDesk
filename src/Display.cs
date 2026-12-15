@@ -15,7 +15,23 @@ namespace Orbit {
         public Point? Pointer;
         public bool Dual { get { return Mode==AgentMode.Both; } }
         public AgentState Current { get { return IsAntigravity?Gravity:Codex; } }
-        public Snapshot Data { get { return Current.Data; } }
+        Snapshot codexSnapshot,gravitySnapshot,combined;
+        public Snapshot Data {
+            get {
+                if(!Dual) return Current.Data;
+                if(codexSnapshot!=Codex.Data || gravitySnapshot!=Gravity.Data) {
+                    codexSnapshot=Codex.Data;
+                    gravitySnapshot=Gravity.Data;
+                    combined=new Snapshot {
+                        Connected=codexSnapshot.Connected || gravitySnapshot.Connected,
+                        Jobs=codexSnapshot.Jobs.Concat(gravitySnapshot.Jobs)
+                            .OrderByDescending(j=>j.Waiting).ThenByDescending(j=>j.Active)
+                            .ThenByDescending(j=>j.Active?j.Start:j.End).ToArray()
+                    };
+                }
+                return combined;
+            }
+        }
         static readonly ImageSource CodexLogo=LoadLogo("Codex.png");
         static readonly ImageSource AntigravityLogo=LoadLogo("Antigravity.png");
         static ImageSource LoadLogo(string name) {
@@ -29,6 +45,9 @@ namespace Orbit {
             }
         }
         public AgentMode Mode;
+        public const int FirstPage=-1;
+        public bool ShowingClock { get { return IsClock || Page==-1; } }
+        public const double FirstDot=120;
         public bool IsClock { get { return Mode==AgentMode.Clock; } }
         public bool IsAntigravity { get { return Mode==AgentMode.Antigravity || Dual && FocusAg; } }
         public string Agent { get { return IsClock?"时钟":Dual?"双星":Current.Name; } }
@@ -186,7 +205,7 @@ namespace Orbit {
             int i=(int)state;
             double s=Math.Sin(t*2.15), pulse=(s+1)/2;
             Vector gaze=new Vector();
-            if(Pointer.HasValue && Page==0) {
+            if(Pointer.HasValue && Page==0 && (!Dual || (Pointer.Value.X<150)==(x<150))) {
                 gaze=Pointer.Value-new Point(x,y);
                 gaze*=Math.Min(.16,8/Math.Max(1,gaze.Length));
             }
@@ -287,12 +306,17 @@ namespace Orbit {
             if(m==null || !m.Valid) return "#778094";
             return m.Left<=10?"#FF7774":m.Left<=30?"#FFC062":slot==0?"#71E8CE":"#BAAAFF";
         }
+        void Progress(Meter meter,string color,double x,double y,double width,double height) {
+            Box(B("#353B50"),x,y-height/2,width,height,height/2);
+            if(meter.Valid && meter.Left>0)
+                Box(B(color),x,y-height/2,width*meter.Left/100,height,height/2);
+        }
         void Mini(Meter m,int index) {
             double x=Amount.Windows.Count==1?96:index==0?35:155;
             string color=ColorOf(m,index);
-            Text(m.Label,x,235,12,Gray,true,-1,36);
-            Box(B("#34394C"),x+36,232.5,43,5,2.5);
-            if(m!=null && m.Valid && m.Left>0) Box(B(color),x+36,232.5,.43*m.Left,5,2.5);
+            int gap=m.Label.Length<=2?22:36;
+            Text(m.Label,x,235,12,Gray,true,-1,gap-2);
+            Progress(m,color,x+gap,235,75-gap,5);
             Text(m==null?"—":m.Percent,x+112,235,13,color,true,1);
         }
         sealed class Marquee {
@@ -301,25 +325,29 @@ namespace Orbit {
             public FormattedText[] Lines;
             public Snapshot Snapshot;
             public bool Compact;
+            public double? PausedAt;
+            public void Pause(bool pause,double now) {
+                if(pause==PausedAt.HasValue) return;
+                if(pause) PausedAt=now;
+                else {
+                    Start+=now-PausedAt.Value;
+                    PausedAt=null;
+                }
+            }
         }
         readonly Marquee codexTitles=new Marquee(), gravityTitles=new Marquee();
-        double pausedAt;
-        bool paused;
-        public void PauseTitles(bool pause) {
-            if(paused==pause) return;
-            if(pause) pausedAt=Seconds;
-            else {
-                codexTitles.Start+=Seconds-pausedAt;
-                gravityTitles.Start+=Seconds-pausedAt;
-            }
-            paused=pause;
+        public void Hover(Point? p) {
+            Pointer=p;
+            bool home=p.HasValue && !IsClock && Page==0;
+            codexTitles.Pause(home && (Dual?p.Value.X<150:!IsAntigravity),Seconds);
+            gravityTitles.Pause(home && (Dual?p.Value.X>=150:IsAntigravity),Seconds);
         }
         void TaskTitle(AgentState agent,double center) {
             var data=agent.Data;
             var strip=agent.IsAg?gravityTitles:codexTitles;
             double width=Dual?106:218, y=Dual?195:209;
             double left=center-width/2;
-            double now=paused?pausedAt:Seconds;
+            double now=strip.PausedAt??Seconds;
             if(strip.Snapshot!=data || strip.Compact!=Dual) {
                 strip.Snapshot=data;
                 var names=data.Jobs.Take(Math.Max(1,data.Running)).Select(j=>j.Name).ToArray();
@@ -354,6 +382,8 @@ namespace Orbit {
             Mood mood=data.Face;
             string accent=Accents[(int)mood];
             double left=x-53;
+            if(Pointer.HasValue && (Pointer.Value.X>=150)==agent.IsAg)
+                Box(B("#1318DADA"),x-58,39,116,211,14,Stroke(B("#527EE1D9"),1));
             d.DrawImage(agent.IsAg?AntigravityLogo:CodexLogo,new Rect(left,43,16,16));
             Text(agent.Name,left+21,51,13,White,true,-1);
             d.PushOpacity(.16);
@@ -380,9 +410,9 @@ namespace Orbit {
                 var m=q.Windows[i];
                 double y=rows==1?231:221+19*i;
                 string color=ColorOf(m,i);
-                Text(m.Label,left,y,11.5,Gray,true,-1,29);
-                Box(B("#34394C"),left+29,y-2,40,4,2);
-                if(m.Valid && m.Left>0) Box(B(color),left+29,y-2,.4*m.Left,4,2);
+                int gap=m.Label.Length<=2?22:29;
+                Text(m.Label,left,y,11.5,Gray,true,-1,gap-2);
+                Progress(m,color,left+gap,y,70-gap,4);
                 Text(m.Percent,left+106,y,12,color,true,1);
             }
         }
@@ -390,7 +420,6 @@ namespace Orbit {
             Line(B("#30334A"),1,150,52,150,240);
             Twin(Codex,89);
             Twin(Gravity,211);
-            for(int i=0;i<3;i++) Dot("#ACB5C8",246+5*i,34,1.2);
         }
         void Dashboard(Mood mood) {
             int i=(int)mood;
@@ -417,7 +446,43 @@ namespace Orbit {
             else for(int slot=0;slot<Math.Min(2,Amount.Windows.Count);slot++) Mini(Amount.Windows[slot],slot);
         }
         public int QuotaPage;
-        public int QuotaPages { get { return Amount==null?1:Math.Max(1,(Amount.Windows.Count+1)/2); } }
+        static int LimitPages(AgentState agent) {
+            return agent.Amount==null?1:Math.Max(1,(agent.Amount.Windows.Count+1)/2);
+        }
+        public int QuotaPages {
+            get { return Dual?Math.Max(LimitPages(Codex),LimitPages(Gravity)):LimitPages(Current); }
+        }
+        int CardShift { get { return QuotaPages>1?0:9; } }
+        void QuotaCard(AgentState agent,double y) {
+            Box(B("#171B29"),35,y,230,80,14,Stroke(B("#2A3042"),1));
+            d.DrawImage(agent.IsAg?AntigravityLogo:CodexLogo,new Rect(46,y+8,16,16));
+            Text(agent.Name,68,y+16,13,White,true,-1);
+            var q=agent.Amount;
+            if(q==null || q.Windows.Count==0) {
+                Text(agent.Refreshing?"正在刷新…":q==null?"查询失败 · F5 重试":q.Message,150,y+51,12,Gray,false,0,206);
+                return;
+            }
+            string sync=agent.Refreshing?"刷新中":"同步 "+DateTimeOffset.FromUnixTimeSeconds(q.Time).LocalDateTime.ToString("HH:mm");
+            Text(sync,255,y+16,12.5,"#C4CDE2",true,1);
+            int start=Math.Min(QuotaPage,LimitPages(agent)-1)*2;
+            int count=Math.Min(2,q.Windows.Count-start);
+            for(int i=0;i<count;i++) {
+                Meter m=q.Windows[start+i];
+                double cy=y+(count==1?51:40+i*23);
+                string color=ColorOf(m,i);
+                int gap=m.Label.Length<=2?22:38;
+                Text(m.Label,46,cy,11.5,White,true,-1,gap-2);
+                Progress(m,color,46+gap,cy,87-gap,5);
+                Text(m.Percent,171,cy,12.5,color,true,1);
+                string reset="—";
+                if(m.Valid && m.Reset>0) {
+                    var local=DateTimeOffset.FromUnixTimeSeconds(m.Reset).LocalDateTime;
+                    string date=local.Date==DateTime.Today?"今天":local.ToString("MM/dd");
+                    reset=date+" "+local.ToString("HH:mm");
+                }
+                Text(reset,255,cy,13,"#EFF3FF",true,1);
+            }
+        }
         void Arc(double x,double y,double r,double start,double end,Brush color,double width) {
             if(end<=start) return;
             var pts=new Point[81];
@@ -456,11 +521,32 @@ namespace Orbit {
             }
         }
         public int Pages { get { return Math.Max(1,(Data.Jobs.Length+Count-1)/Count); } }
+        static string LimitDetail(AgentState source) {
+            var q=source.Amount;
+            string title=source.Name;
+            if(q==null) return title+"\n"+(source.Refreshing?"正在刷新…":"查询失败 · F5 重试");
+            if(!string.IsNullOrEmpty(q.Plan)) title+=" · "+q.Plan.ToUpperInvariant();
+            if(q.Windows.Count==0) return title+"\n"+q.Message;
+            return title+"\n"+string.Join("\n\n",q.Windows.Select(m=>{
+                string name=string.IsNullOrEmpty(m.Group)?m.Label:m.Group+" · "+m.Label;
+                string reset=m.Valid && m.Reset>0?DateTimeOffset.FromUnixTimeSeconds(m.Reset).LocalDateTime.ToString("MM/dd HH:mm")+" 重置   ·   ":"";
+                return name+"   剩余 "+m.Percent+"\n"+reset+m.Countdown;
+            }));
+        }
         public string Detail(Point p) {
-            if(Page==0) return null;
-            if(Dual && p.Y<60 && p.X<213) return "点击切换到 "+(FocusAg?"Codex":"Antigravity");
-            if(p.Y<60 && p.X>228) return "菜单 · 显示设置";
-            if(p.Y>250) return "切换页面 · 动态 / 额度 / 任务";
+            if(IsClock || Page<0 || Folded) return null;
+            if(Page==0) {
+                var source=Dual?(p.X<150?Codex:Gravity):Current;
+                if(p.Y>=216 && p.Y<=249) return LimitDetail(source);
+                if(p.Y<(Dual?179:196) || p.Y>=216 || source.Data.Jobs.Length==0) return null;
+                if(!Dual && source.Data.Face==Mood.Sleep) return null;
+                var jobs=source.Data.Jobs.Take(Math.Max(1,source.Data.Running));
+                return source.Name+"\n"+string.Join("\n\n",jobs.Select(j=>j.Label+"   "+Elapsed(j)+"\n"+j.Name));
+            }
+            if(p.Y>250) return Dual?"切换页面 · 时钟 / 双星 / 额度 / 任务":"切换页面 · 时钟 / 动态 / 额度 / 任务";
+            if(Dual && Page==1 && p.Y>=60+CardShift && p.Y<=228+CardShift) {
+                return LimitDetail(p.Y<145+CardShift?Codex:Gravity);
+            }
             if(Page==1) return "点击返回星团 · F5 刷新额度";
             if(p.Y<62 || p.Y>228) return Pages>1 ? "滚轮翻页" : null;
             int index=Count==1 ? 0 : p.Y<145 ? 0 : 1;
@@ -468,7 +554,7 @@ namespace Orbit {
             index+=Count*Offset;
             if(index>=Data.Jobs.Length) return null;
             var job=Data.Jobs[index];
-            return job.Name+"\n"+job.Label+"  ·  "+Elapsed(job);
+            return (Dual?(Gravity.Data.Jobs.Contains(job)?"Antigravity · ":"Codex · "):"")+job.Name+"\n"+job.Label+"  ·  "+Elapsed(job);
         }
         static string Elapsed(Job j) {
             long delta=Math.Max(0,(j.Active?Clock.Now:j.End)-j.Start);
@@ -496,17 +582,22 @@ namespace Orbit {
                 string color=Accents[(int)j.Mood];
                 var border=B((j.Waiting?"#DE":"#62")+color.Substring(1));
                 Box(B("#18"+color.Substring(1)),x,y,w,h,13,Stroke(border,j.Waiting?1.8:1));
+                if(Dual) {
+                    var icon=Gravity.Data.Jobs.Contains(j)?AntigravityLogo:CodexLogo;
+                    if(count==2) d.DrawImage(icon,new Rect(x+79,y+17,16,16));
+                    else d.DrawImage(icon,new Rect(x+10,y+9,16,16));
+                }
                 if(count==1) {
                     Pet(j.Mood,150,y+49,.62);
                     Text(j.Name,150,y+102,14,White,true,0,208);
                     Text(j.Label+"   "+Elapsed(j),150,y+135,14,color,true);
                 } else if(count==2) {
                     Pet(j.Mood,x+42,y+40,.42);
-                    Text(j.Name,x+79,y+25,13,White,true,-1,142);
+                    Text(j.Name,x+(Dual?101:79),y+25,13,White,true,-1,Dual?120:142);
                     Text(j.Label+"   "+Elapsed(j),x+79,y+52,12,color,true,-1);
                 } else {
-                    Dot(color,x+14,y+17,3);
-                    Text(j.Label,x+24,y+16,11.5,color,true,-1);
+                    if(!Dual) Dot(color,x+14,y+17,3);
+                    Text(j.Label,x+(Dual?31:24),y+16,11.5,color,true,-1);
                     Text(j.Name,x+10,y+39,12.5,White,true,-1,w-20);
                     Text(Elapsed(j),x+10,y+61,11,Gray,false,-1);
                 }
@@ -576,7 +667,6 @@ namespace Orbit {
             Spark(150,229,4.5,"#B4A6FF");
             Line(B("#505778"),1,122,229,139,229);
             Line(B("#505778"),1,161,229,178,229);
-            for(int i=0;i<3;i++) Dot("#ACB5C8",244+5*i,48,1.4);
         }
         public void Paint(DrawingContext context) {
             d=context; t=Seconds; LocalHour=DateTime.Now.Hour;
@@ -602,13 +692,18 @@ namespace Orbit {
                 d=null;
                 return;
             }
-            if(Dual && Page==0) Twins();
+            if(ShowingClock) {
+                d.PushTransform(new TranslateTransform(15,7));
+                d.PushTransform(new ScaleTransform(.9,.9));
+                ClockFace(DateTime.Now);
+                d.Pop();
+                d.Pop();
+            } else if(Dual && Page==0) Twins();
             else {
                 Mood face=Data.Face;
                 string title=Page==0 ? Agent : Page==1 ? "剩余额度" : "并行任务";
-                if(Dual) title=Current.Name+(Page==1?" · 额度":" · 任务");
                 string led=!Data.Connected?"#7E879D":face==Mood.Sleep?"#72E2BF":Accents[(int)face];
-                if(Page==0 || Dual) {
+                if(Page==0) {
                     d.DrawImage(IsAntigravity?AntigravityLogo:CodexLogo,new Rect(36,34,18,18));
                     Text(title,60,42.5,13.2,White,true,-1);
                 } else {
@@ -616,10 +711,14 @@ namespace Orbit {
                     Dot(led,44,43,3.1);
                     Text(title,55,42.5,13.2,White,true,-1);
                 }
-                Text(DateTime.Now.ToString("HH:mm"),232,42.5,12.7,Gray,true,1);
-                for(int i=0;i<3;i++) Dot("#D9D9E8",247+5*i,43,1.36);
+                Text(DateTime.Now.ToString("HH:mm"),255,42.5,12.7,Gray,true,1);
                 if(Page==0) Dashboard(face);
-                else if(Page==1) {
+                else if(Page==1 && Dual) {
+                    QuotaPage=Math.Min(QuotaPage,QuotaPages-1);
+                    QuotaCard(Codex,61+CardShift);
+                    QuotaCard(Gravity,147+CardShift);
+                    if(QuotaPages>1) Text("‹    "+(QuotaPage+1)+" / "+QuotaPages+"    ›",150,242,11,Gray);
+                } else if(Page==1) {
                     bool empty=Amount==null || Amount.Windows.Count==0;
                     if(!empty) {
                         QuotaPage=Math.Min(QuotaPage,QuotaPages-1);
@@ -632,8 +731,8 @@ namespace Orbit {
                     Text(footer,150,empty?146:243,12,Gray);
                 } else Tasks();
             }
-            for(int n=0;n<3;n++) {
-                double x=130+n*20;
+            for(int n=FirstPage;n<3;n++) {
+                double x=FirstDot+(n-FirstPage)*20;
                 if(n==Page) Box(B("#E4E7FA"),x-6,260,12,4,2);
                 else Dot("#565C72",x,262,2.1);
             }
