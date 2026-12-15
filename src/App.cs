@@ -596,6 +596,9 @@ namespace Orbit {
                     using(process) {
                         try {
                             if(name=="Codex" && process.MainWindowHandle==IntPtr.Zero) continue;
+                            // Closing Antigravity's last window can leave the desktop client in the tray.
+                            // Keep Find() tied to actual windows so clicking the planet can reopen it.
+                            if(isAg && !process.HasExited) found|=AgentMode.Antigravity;
                             if(name=="ChatGPT") {
                                 string path=process.MainModule.FileName;
                                 if(path.IndexOf(@"\OpenAI.Codex_",StringComparison.OrdinalIgnoreCase)<0) continue;

@@ -349,6 +349,21 @@ namespace Orbit {
                 }
             }
         }
+        // In Antigravity 2.40 the summary can still say RUNNING during approval.
+        // Check only step metadata after the latest USER_INPUT (14). WAITING is 9,
+        // distinct from PENDING (1), RUNNING (2) and QUEUED (11).
+        static bool WaitingForInput(string summaryPath,string id) {
+            Guid conversation;
+            if(!Guid.TryParseExact(id,"D",out conversation)) return false;
+            string path=Path.Combine(Path.GetDirectoryName(summaryPath),"conversations",id+".db");
+            if(!File.Exists(path)) return false;
+            const string sql=@"SELECT 1 FROM steps WHERE status=9 AND idx>
+                coalesce((SELECT max(idx) FROM steps WHERE step_type=14),-1) LIMIT 1";
+            try {
+                using(var db=new Store(path)) return db.Query(sql,1).Any();
+            } catch(IOException) { return false; }
+              catch(UnauthorizedAccessException) { return false; }
+        }
         public static Snapshot Read(string path) {
             const string sql=@"SELECT conversation_id,title,status,not_fully_idle,killed,
                 strftime('%s',last_modified_time),strftime('%s',last_user_input_time)
@@ -362,7 +377,8 @@ namespace Orbit {
                     long.TryParse(row[6],out start);
                     string status=row[2].ToUpperInvariant();
                     bool waiting=status.Contains("WAITING") || status.Contains("APPROVAL") || status.Contains("NEEDS_INPUT");
-                    bool running=waiting || status.EndsWith("_RUNNING") || status.EndsWith("_QUEUED") || row[3]=="1";
+                    bool running=waiting || status.EndsWith("_RUNNING") || status.EndsWith("_BUSY") ||
+                        status.EndsWith("_QUEUED") || row[3]=="1";
                     bool failed=status.Contains("ERROR") || status.Contains("FAILED");
                     bool stopped=row[4]=="1" || status.Contains("CANCEL") || status.Contains("INTERRUPT");
                     string title=Regex.Replace(row[1],@"\s+"," ").Trim();
@@ -375,6 +391,9 @@ namespace Orbit {
                     jobs.Add(job);
                 }
             }
+            // Release the summary read transaction before opening individual step databases.
+            foreach(var job in jobs.Where(j=>j.Active && !j.Waiting))
+                job.Waiting=WaitingForInput(path,job.Id);
             return new Snapshot { Connected=true, Jobs=jobs.OrderByDescending(j=>j.Waiting)
                 .ThenByDescending(j=>j.Active).ThenByDescending(j=>j.Updated).ToArray() };
         }
@@ -391,9 +410,55 @@ namespace Orbit {
             public bool Waiting;
         }
         readonly Dictionary<string,Tail> tails=new Dictionary<string,Tail>();
-        static readonly Regex waitCall=new Regex(@"""name""\s*:\s*""(?:[^""]*\.)?(?:request_user_input|request_user_input_async|ask_user|request_permissions)""");
+        const string inputTool=@"(?:\w+__)?(?:request_user_input(?:_async)?|ask_user|request_permissions)";
+        static readonly Regex waitCall=new Regex(@"^(?:\w+\.)*"+inputTool+"$");
+        // Desktop Codex wraps native calls inside exec. Ignore tool names in shell
+        // strings, comments and examples, and never evaluate the wrapper code.
+        static readonly Regex wrappedTool=new Regex(
+            @"//[^\r\n]*|/\*[\s\S]*?\*/|(?<quote>['""\x60])(?:\\[\s\S]|(?!\k<quote>)[^\\])*\k<quote>"+
+            @"|(?<request>\b(?:tools\.)?"+inputTool+@"\s*\()"+
+            @"|(?<command>\btools\.exec_command\s*\()"+
+            @"|(?<elevated>\bsandbox_permissions\s*:\s*['""]require_escalated['""])",
+            RegexOptions.None,TimeSpan.FromMilliseconds(50));
+        static bool NeedsInput(Map payload,JavaScriptSerializer parser) {
+            string name=Convert.ToString(Quota.Get(payload,"name"));
+            if(waitCall.IsMatch(name)) return true;
+            if(name=="exec_command" || name=="functions.exec_command") {
+                var args=parser.Deserialize<Map>(Convert.ToString(Quota.Get(payload,"arguments")));
+                return Convert.ToString(Quota.Get(args,"sandbox_permissions"))=="require_escalated";
+            }
+            if(name!="exec" && name!="functions.exec") return false;
+            string input=Convert.ToString(Quota.Get(payload,"input"));
+            if(!input.Contains("request_") && !input.Contains("ask_user") && !input.Contains("require_escalated")) return false;
+            bool command=false;
+            foreach(Match token in wrappedTool.Matches(input)) {
+                if(token.Groups["request"].Success) return true;
+                if(token.Groups["command"].Success) command=true;
+                if(command && token.Groups["elevated"].Success) return true;
+            }
+            return false;
+        }
+        // An async question returns {"accepted":true} immediately. Its actual
+        // answer arrives later as a user message keyed by the original call ID.
+        static void ApplyReply(Map payload,HashSet<string> pending,JavaScriptSerializer parser) {
+            const string tag="<send_user_message_question_reply>";
+            var content=Quota.Get(payload,"content") as System.Collections.IEnumerable;
+            if(content==null || pending.Count==0 || Convert.ToString(Quota.Get(payload,"role"))!="user") return;
+            foreach(var part in content.OfType<Map>()) {
+                string text=Convert.ToString(Quota.Get(part,"text")).Trim();
+                if(!text.StartsWith(tag,StringComparison.Ordinal)) continue;
+                int end=text.IndexOf("</send_user_message_question_reply>",StringComparison.Ordinal);
+                if(end<tag.Length) continue;
+                var replies=parser.Deserialize<Map[]>(text.Substring(tag.Length,end-tag.Length));
+                if(replies==null) continue;
+                foreach(var reply in replies) {
+                    var key=parser.Deserialize<object[]>(Convert.ToString(Quota.Get(reply,"questionItemId")));
+                    if(key!=null && key.Length>=2) pending.Remove(Convert.ToString(key[1]));
+                }
+            }
+        }
         static readonly Regex waitEvent=new Regex(@"^(\w+_approval_request|request_user_input|request_permissions|approval_required|waiting_for_input|waiting_for_approval)$");
-        static readonly Regex resolved=new Regex(@"^(task_complete|turn_aborted|task_started|user_message|user_input_response|approval_response|request_user_input_response|exec_command_begin|exec_command_end|agent_message)$");
+        static readonly Regex resolved=new Regex(@"^(user_input_response|approval_response|request_permissions_response|request_user_input_response|exec_command_begin|exec_command_end)$");
         // Only complete records at the end of an active rollout, never saved chat text.
         static void ReadTail(Job j,Tail cache) {
             using(var stream=new FileStream(j.FileName,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)) {
@@ -402,8 +467,8 @@ namespace Orbit {
                 long offset=Math.Max(0,len-384*1024);
                 stream.Position=offset;
                 var serializer=new JavaScriptSerializer();
-                bool wait=false;
                 var requests=new HashSet<string>();
+                var questions=new HashSet<string>();
                 using(var reader=new StreamReader(stream,Encoding.UTF8)) {
                     if(offset!=0) reader.ReadLine();
                     string line;
@@ -415,20 +480,26 @@ namespace Orbit {
                             var row=serializer.Deserialize<Map>(line);
                             var payload=Quota.Get(row,"payload") as Map;
                             string type=Convert.ToString(Quota.Get(payload,"type"));
-                            if(waitEvent.IsMatch(type)) wait=true;
-                            else if(resolved.IsMatch(type)) { wait=false; requests.Clear(); }
-                            else if(type=="function_call" || type=="custom_tool_call") {
-                                string input=Convert.ToString(Quota.Get(payload,"input"));
-                                if(waitCall.IsMatch(line) || Regex.IsMatch(input,@"\b(?:request_user_input_async|request_user_input|ask_user)\s*\("))
-                                    requests.Add(Convert.ToString(Quota.Get(payload,"call_id")));
-                            } else if(type=="function_call_output" || type=="custom_tool_call_output") {
-                                requests.Remove(Convert.ToString(Quota.Get(payload,"call_id")));
-                                wait=false;
+                            string id=Convert.ToString(Quota.Get(payload,"call_id"));
+                            if(waitEvent.IsMatch(type)) requests.Add(id);
+                            else if(type=="task_complete" || type=="turn_aborted" || type=="task_started") {
+                                requests.Clear(); questions.Clear();
+                            } else if(type=="message") {
+                                ApplyReply(payload,questions,serializer);
+                            } else if(type=="function_call" || type=="custom_tool_call") {
+                                if(Convert.ToString(Quota.Get(payload,"name"))=="request_user_input_async")
+                                    questions.Add(id);
+                                else if(NeedsInput(payload,serializer)) requests.Add(id);
+                            } else if(resolved.IsMatch(type) || type=="function_call_output" || type=="custom_tool_call_output") {
+                                requests.Remove(id);
+                                requests.Remove("");
+                                if(questions.Contains(id) && !Regex.IsMatch(Convert.ToString(Quota.Get(payload,"output")),
+                                    @"""accepted""\s*:\s*true")) questions.Remove(id);
                             }
-                        } catch(ArgumentException) {} catch(InvalidOperationException) {}
+                        } catch(ArgumentException) {} catch(InvalidOperationException) {} catch(RegexMatchTimeoutException) {}
                     }
                 }
-                cache.Waiting=wait || requests.Count>0;
+                cache.Waiting=requests.Count>0 || questions.Count>0;
                 cache.Size=len;
             }
         }
