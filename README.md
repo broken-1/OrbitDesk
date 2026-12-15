@@ -40,7 +40,7 @@
 | 回到主界面 | 按 Esc，或者等待 10 秒 |
 
 <div align="center">
-<img src="docs/images/rest.png" width="250" alt="多任务卫星与灰色休息状态">　<img src="docs/images/night.png" width="250" alt="戴着紫色睡帽的工作星球">
+<img src="docs/images/rest.png" width="250" alt="多任务卫星与灰色休息状态">　<img src="docs/images/night-work.png" width="250" alt="星团完整窗口，模拟 23:26 的 Codex 工作状态">
 </div>
 
 并行任务会带来环绕的小卫星。额度耗尽、任务停下后，星球会变灰休息。当地时间 23:00 至次日 06:00，仍在工作的星球戴上小睡帽。时钟模式下，星空缓慢闪烁，每到整点会有一阵流星雨。
