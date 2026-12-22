@@ -26,7 +26,9 @@ namespace Orbit {
                 return Mood.Sleep;
             }
         }
-        public bool Waiting;
+        public bool Waiting, Asking;
+        public bool Stale { get { return Active && !Waiting && Updated>0 && Clock.Now-Updated>=600; } }
+        public bool RecentInterrupted { get { return Status=="interrupted" && End>0 && Clock.Now-End<45; } }
         public string Label {
             get {
                 if (Status == "idle") return "空闲";
@@ -102,7 +104,12 @@ namespace Orbit {
         public Quota Amount;
         public DateTime LoginStamp;
         public long NextRefresh;
-        public bool Refreshing;
+        bool quotaRequestInProgress;
+        public bool ManualQuotaRefresh { get; private set; }
+        public bool QuotaRefreshFailed { get; private set; }
+        public bool QuotaIsStale {
+            get { return Amount!=null && (QuotaRefreshFailed || Amount.Windows.Any(m=>!m.Valid)); }
+        }
         public int Failures;
         Mood lastMood;
         public double ChangedAt;
@@ -133,8 +140,33 @@ namespace Orbit {
                 :File.GetLastWriteTimeUtc(Path.Combine(Observer.Home,"auth.json"));
             if(stamp==LoginStamp) return;
             LoginStamp=stamp;
-            Amount=null;
+            if(!IsAg) {
+                Amount=null;
+                QuotaRefreshFailed=false;
+            }
             NextRefresh=0;
+        }
+        public bool BeginQuotaRefresh(bool manual) {
+            ManualQuotaRefresh|=manual;
+            if(quotaRequestInProgress) return false;
+            quotaRequestInProgress=true;
+            return true;
+        }
+        public bool EndQuotaRefresh() {
+            bool manual=ManualQuotaRefresh;
+            ManualQuotaRefresh=false;
+            quotaRequestInProgress=false;
+            return manual;
+        }
+        public void ApplyQuotaResult(Quota fresh) {
+            bool hasReadings=fresh!=null && fresh.Windows.Count>0;
+            QuotaRefreshFailed=!hasReadings && (fresh==null || !fresh.UnavailableForAccount);
+            if(!QuotaRefreshFailed || Amount==null || Amount.Windows.Count==0) Amount=fresh;
+            NextRefresh=Clock.Now+(hasReadings?120:IsAg?10:30);
+            if(hasReadings) {
+                foreach(Meter window in fresh.Windows)
+                    if(window.Valid && window.Reset>0) NextRefresh=Math.Min(NextRefresh,window.Reset+2);
+            }
         }
     }
 
@@ -152,7 +184,7 @@ namespace Orbit {
         public double Left;
         public long Reset;
         public bool Valid { get { return Reset==0 || Reset>Clock.Now; } }
-        public string Percent { get { return Valid ? Left.ToString("0")+"%" : "—"; } }
+        public string Percent { get { return Left.ToString("0")+"%"; } }
         public string Countdown {
             get {
                 long delta=Reset-Clock.Now;
@@ -169,6 +201,7 @@ namespace Orbit {
         public readonly List<Meter> Windows=new List<Meter>();
         public long Time;
         public string Plan, Message;
+        public bool UnavailableForAccount;
         public static object Get(Map m,string key) { object v; return m!=null && m.TryGetValue(key,out v) ? v : null; }
 
         public static Quota Parse(Map result,string plan) {
@@ -186,7 +219,7 @@ namespace Orbit {
                     Reset=reset>0 && reset<=253402300799 ? reset : 0
                 });
             }
-            q.Windows.Sort((a,b)=>a.Minutes.CompareTo(b.Minutes));
+            q.Windows.Sort((a,b)=>(a.Minutes>0?a.Minutes:int.MaxValue).CompareTo(b.Minutes>0?b.Minutes:int.MaxValue));
             if(q.Windows.Count==0) q.Message="未返回额度数据";
             return q;
         }
@@ -225,7 +258,7 @@ namespace Orbit {
                     process.BeginErrorReadLine();
                     var input=process.StandardInput;
                     input.AutoFlush=true;
-                    input.WriteLine(@"{""id"":1,""method"":""initialize"",""params"":{""clientInfo"":{""name"":""OrbitDesk"",""version"":""1.0""}}}");
+                    input.WriteLine(@"{""id"":1,""method"":""initialize"",""params"":{""clientInfo"":{""name"":""OrbitDesk"",""version"":"""+AppInfo.Version+@"""}}}");
                     var timer=Stopwatch.StartNew();
                     var parser=new JavaScriptSerializer();
                     string plan="";
@@ -241,9 +274,10 @@ namespace Orbit {
                         if(id==2) {
                             var info=Get(response,"result") as Map;
                             var account=Get(info,"account") as Map;
-                            if(info!=null && account==null) return new Quota { Message="请登录 Codex" };
+                            if(info!=null && account==null)
+                                return new Quota { Message="请登录 Codex", UnavailableForAccount=true };
                             if(Convert.ToString(Get(account,"type"))=="apiKey")
-                                return new Quota { Message="API 密钥登录无订阅额度" };
+                                return new Quota { Message="API 密钥登录无订阅额度", UnavailableForAccount=true };
                             plan=Convert.ToString(Get(account,"planType"));
                             input.WriteLine(@"{""id"":3,""method"":""account/rateLimits/read"",""params"":{}}");
                         }
@@ -267,33 +301,54 @@ namespace Orbit {
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             ".gemini","antigravity","conversation_summaries.db");
 
+        static int ParseWindowMinutes(string period) {
+            if(string.IsNullOrEmpty(period)) return 0;
+            switch(period) {
+                case "weekly": return 10080;
+                case "daily": return 1440;
+                case "hourly": return 60;
+                case "five_hour": case "five_hourly": return 300;
+            }
+            var m=Regex.Match(period,@"^(\d+)\s*([mhdw])$");
+            if(!m.Success) return 0;
+            int value;
+            if(!int.TryParse(m.Groups[1].Value,out value) || value<=0) return 0;
+            switch(m.Groups[2].Value) {
+                case "m": return value;
+                case "h": return value*60;
+                case "d": return value*1440;
+                case "w": return value*10080;
+                default: return 0;
+            }
+        }
         public static Quota ParseQuota(Map result) {
             var quota=new Quota { Time=Clock.Now };
             var response=Quota.Get(result,"response") as Map ?? result;
             var groups=Quota.Get(response,"groups") as System.Collections.IEnumerable ?? new object[0];
+            var groupOrder=new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
             foreach(var group in groups.OfType<Map>()) {
-                string name=Convert.ToString(Quota.Get(group,"displayName"));
+                string name=Regex.Replace(Convert.ToString(Quota.Get(group,"displayName"))," Models$","");
+                if(!groupOrder.ContainsKey(name)) groupOrder[name]=groupOrder.Count;
                 var buckets=Quota.Get(group,"buckets") as System.Collections.IEnumerable ?? new object[0];
                 foreach(var bucket in buckets.OfType<Map>()) {
                     var fraction=Quota.Get(bucket,"remainingFraction");
                     if(fraction==null) continue;
-                    string period=Convert.ToString(Quota.Get(bucket,"window")).ToLowerInvariant();
-                    int minutes=0;
-                    switch(period) {
-                        case "weekly": minutes=10080; break;
-                        case "daily": minutes=1440; break;
-                        case "hourly": minutes=60; break;
-                        case "five_hour": case "five_hourly": minutes=300; break;
-                    }
+                    string period=Convert.ToString(Quota.Get(bucket,"window")).Trim().ToLowerInvariant();
+                    int minutes=ParseWindowMinutes(period);
                     DateTimeOffset reset;
                     DateTimeOffset.TryParse(Convert.ToString(Quota.Get(bucket,"resetTime")),out reset);
                     quota.Windows.Add(new Meter {
-                        Group=Regex.Replace(name," Models$",""), Period=period, Minutes=minutes,
+                        Group=name, Period=period, Minutes=minutes,
                         Left=Math.Max(0,Math.Min(100,100*Convert.ToDouble(fraction))),
                         Reset=reset==default(DateTimeOffset)?0:reset.ToUnixTimeSeconds()
                     });
                 }
             }
+            quota.Windows.Sort((a,b)=>{
+                int g=groupOrder[a.Group].CompareTo(groupOrder[b.Group]);
+                if(g!=0) return g;
+                return (a.Minutes>0?a.Minutes:int.MaxValue).CompareTo(b.Minutes>0?b.Minutes:int.MaxValue);
+            });
             if(quota.Windows.Count==0) quota.Message="未返回额度数据";
             return quota;
         }
@@ -330,10 +385,16 @@ namespace Orbit {
                 request.Headers["Connect-Protocol-Version"]="1";
                 request.Headers["X-Codeium-Csrf-Token"]=Convert.ToString(Quota.Get(hub,"csrfToken"));
                 request.ContentLength=2;
-                using(var body=request.GetRequestStream()) body.Write(Encoding.UTF8.GetBytes("{}"),0,2);
-                using(var reply=request.GetResponse())
-                using(var reader=new StreamReader(reply.GetResponseStream()))
-                    return ParseQuota(parser.Deserialize<Map>(reader.ReadToEnd()));
+                try {
+                    using(var body=request.GetRequestStream()) body.Write(Encoding.UTF8.GetBytes("{}"),0,2);
+                    using(var reply=request.GetResponse())
+                    using(var reader=new StreamReader(reply.GetResponseStream())) {
+                        var parsed=ParseQuota(parser.Deserialize<Map>(reader.ReadToEnd()));
+                        if(parsed!=null && parsed.Windows.Count>0) return parsed;
+                    }
+                } catch(WebException) { continue; }
+                  catch(IOException) { continue; }
+                  catch(ArgumentException) { continue; }
             }
             return null;
         }
@@ -349,9 +410,11 @@ namespace Orbit {
                 }
             }
         }
-        // In Antigravity 2.40 the summary can still say RUNNING during approval.
-        // Check only step metadata after the latest USER_INPUT (14). WAITING is 9,
-        // distinct from PENDING (1), RUNNING (2) and QUEUED (11).
+        // In Antigravity 2.40+ conversation_summaries.status only has IDLE/RUNNING/CANCELING/BUSY.
+        // Inspect step metadata after the latest USER_INPUT (14): WAITING is 9,
+        // ERROR_MESSAGE is step_type 17, ERROR is status 7, CANCELED/INTERRUPTED are 6/12.
+        static readonly Dictionary<string,KeyValuePair<long,string>> finishedCache=
+            new Dictionary<string,KeyValuePair<long,string>>();
         static bool WaitingForInput(string summaryPath,string id) {
             Guid conversation;
             if(!Guid.TryParseExact(id,"D",out conversation)) return false;
@@ -363,6 +426,39 @@ namespace Orbit {
                 using(var db=new Store(path)) return db.Query(sql,1).Any();
             } catch(IOException) { return false; }
               catch(UnauthorizedAccessException) { return false; }
+        }
+        static string FinishedStatus(string summaryPath,string id,long updated) {
+            string key=summaryPath+"|"+id;
+            lock(finishedCache) {
+                KeyValuePair<long,string> cached;
+                if(finishedCache.TryGetValue(key,out cached) && cached.Key==updated) return cached.Value;
+            }
+            Guid conversation;
+            if(!Guid.TryParseExact(id,"D",out conversation)) return "idle";
+            string path=Path.Combine(Path.GetDirectoryName(summaryPath),"conversations",id+".db");
+            if(!File.Exists(path)) return "idle";
+            const string sql=@"SELECT step_type,status FROM steps WHERE idx>
+                coalesce((SELECT max(idx) FROM steps WHERE step_type=14),-1)
+                ORDER BY idx DESC LIMIT 1";
+            string result="idle";
+            try {
+                using(var db=new Store(path)) {
+                    var last=db.Query(sql,2).FirstOrDefault();
+                    if(last!=null) {
+                        int type,st;
+                        int.TryParse(last[0],out type);
+                        int.TryParse(last[1],out st);
+                        if(type==17 || st==7 || st==4) result="failed";
+                        else if(st==6 || st==12) result="interrupted";
+                    }
+                }
+            } catch(IOException) { return "idle"; }
+              catch(UnauthorizedAccessException) { return "idle"; }
+            lock(finishedCache) {
+                if(finishedCache.Count>200) finishedCache.Clear();
+                finishedCache[key]=new KeyValuePair<long,string>(updated,result);
+            }
+            return result;
         }
         public static Snapshot Read(string path) {
             const string sql=@"SELECT conversation_id,title,status,not_fully_idle,killed,
@@ -394,6 +490,8 @@ namespace Orbit {
             // Release the summary read transaction before opening individual step databases.
             foreach(var job in jobs.Where(j=>j.Active && !j.Waiting))
                 job.Waiting=WaitingForInput(path,job.Id);
+            foreach(var job in jobs.Where(j=>j.Status=="idle"))
+                job.Status=FinishedStatus(path,job.Id,job.Updated);
             return new Snapshot { Connected=true, Jobs=jobs.OrderByDescending(j=>j.Waiting)
                 .ThenByDescending(j=>j.Active).ThenByDescending(j=>j.Updated).ToArray() };
         }
@@ -407,21 +505,26 @@ namespace Orbit {
         static long Number(string s) { long v; return long.TryParse(s,out v)?v:0; }
         class Tail {
             public long Size=-1;
-            public bool Waiting;
+            public bool Waiting, Asking;
         }
         readonly Dictionary<string,Tail> tails=new Dictionary<string,Tail>();
+        const string askTool=@"(?:\w+__)?(?:request_user_input(?:_async)?|ask_user)";
         const string inputTool=@"(?:\w+__)?(?:request_user_input(?:_async)?|ask_user|request_permissions)";
+        static readonly Regex askCall=new Regex(@"^(?:\w+\.)*"+askTool+"$");
         static readonly Regex waitCall=new Regex(@"^(?:\w+\.)*"+inputTool+"$");
         // Desktop Codex wraps native calls inside exec. Ignore tool names in shell
         // strings, comments and examples, and never evaluate the wrapper code.
         static readonly Regex wrappedTool=new Regex(
             @"//[^\r\n]*|/\*[\s\S]*?\*/|(?<quote>['""\x60])(?:\\[\s\S]|(?!\k<quote>)[^\\])*\k<quote>"+
-            @"|(?<request>\b(?:tools\.)?"+inputTool+@"\s*\()"+
+            @"|(?<ask>\b(?:tools\.)?"+askTool+@"\s*\()"+
+            @"|(?<request>\b(?:tools\.)?(?:\w+__)?request_permissions\s*\()"+
             @"|(?<command>\btools\.exec_command\s*\()"+
             @"|(?<elevated>\bsandbox_permissions\s*:\s*['""]require_escalated['""])",
             RegexOptions.None,TimeSpan.FromMilliseconds(50));
-        static bool NeedsInput(Map payload,JavaScriptSerializer parser) {
+        static bool NeedsInput(Map payload,JavaScriptSerializer parser,out bool isQuestion) {
+            isQuestion=false;
             string name=Convert.ToString(Quota.Get(payload,"name"));
+            if(askCall.IsMatch(name)) { isQuestion=true; return true; }
             if(waitCall.IsMatch(name)) return true;
             if(name=="exec_command" || name=="functions.exec_command") {
                 var args=parser.Deserialize<Map>(Convert.ToString(Quota.Get(payload,"arguments")));
@@ -432,6 +535,7 @@ namespace Orbit {
             if(!input.Contains("request_") && !input.Contains("ask_user") && !input.Contains("require_escalated")) return false;
             bool command=false;
             foreach(Match token in wrappedTool.Matches(input)) {
+                if(token.Groups["ask"].Success) { isQuestion=true; return true; }
                 if(token.Groups["request"].Success) return true;
                 if(token.Groups["command"].Success) command=true;
                 if(command && token.Groups["elevated"].Success) return true;
@@ -487,9 +591,13 @@ namespace Orbit {
                             } else if(type=="message") {
                                 ApplyReply(payload,questions,serializer);
                             } else if(type=="function_call" || type=="custom_tool_call") {
+                                bool isQuestion;
                                 if(Convert.ToString(Quota.Get(payload,"name"))=="request_user_input_async")
                                     questions.Add(id);
-                                else if(NeedsInput(payload,serializer)) requests.Add(id);
+                                else if(NeedsInput(payload,serializer,out isQuestion)) {
+                                    if(isQuestion) questions.Add(id);
+                                    else requests.Add(id);
+                                }
                             } else if(resolved.IsMatch(type) || type=="function_call_output" || type=="custom_tool_call_output") {
                                 requests.Remove(id);
                                 requests.Remove("");
@@ -500,6 +608,7 @@ namespace Orbit {
                     }
                 }
                 cache.Waiting=requests.Count>0 || questions.Count>0;
+                cache.Asking=questions.Count>0 && requests.Count==0;
                 cache.Size=len;
             }
         }
@@ -537,6 +646,7 @@ namespace Orbit {
                 try {
                     ReadTail(j,tail);
                     j.Waiting=j.Active && tail.Waiting;
+                    j.Asking=j.Active && tail.Asking;
                 } catch(IOException) {} catch(UnauthorizedAccessException) {}
             }
             foreach(string old in tails.Keys.Except(recent.Select(j=>j.Id)).ToList()) tails.Remove(old);

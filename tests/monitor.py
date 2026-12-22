@@ -63,6 +63,10 @@ with tempfile.TemporaryDirectory() as temp:
     gravity(root / "Busy-new-turn", [(132, 9), (14, 3), (132, 2)])
     gravity(root / "Busy-missing", None)
     gravity(root / "Sleep-idle", [(132, 9)], "IDLE")
+    gravity(root / "Error-ag-message", [(14, 3), (15, 7), (17, 3)], "IDLE")
+    gravity(root / "Error-ag-step", [(14, 3), (15, 7)], "IDLE")
+    gravity(root / "Sleep-ag-recovered", [(14, 3), (132, 7), (15, 3)], "IDLE")
+    gravity(root / "Sleep-ag-canceled", [(14, 3), (15, 6)], "IDLE")
     subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", r"""
         $ErrorActionPreference = 'Stop'
         $asm = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($env:ORBIT_TEST_EXE))
@@ -77,6 +81,41 @@ with tempfile.TemporaryDirectory() as temp:
             if ($snapshot.Jobs.Count -ne 1 -or $snapshot.Face.ToString() -ne $case.Name.Split('-')[0]) {
                 throw ($case.Name + ' got ' + $snapshot.Face)
             }
+            if ($case.Name -eq 'Wait-async' -and -not $snapshot.Jobs[0].Asking) {
+                throw 'Wait-async should set Asking=true'
+            }
+            if ($case.Name -eq 'Wait-permission' -and $snapshot.Jobs[0].Asking) {
+                throw 'Wait-permission should set Asking=false'
+            }
             Write-Output ('PASS ' + $case.Name)
         }
+        $parser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+        $agJson = '{"groups":[{"displayName":"Gemini Models","buckets":[{"window":"weekly","remainingFraction":0.96},{"window":"5h","remainingFraction":0.90}]},{"displayName":"Claude Models","buckets":[{"window":"daily","remainingFraction":0.50},{"window":"five_hour","remainingFraction":0.80},{"window":"hourly","remainingFraction":0.70}]}]}'
+        $agMap = $parser.DeserializeObject($agJson)
+        $quota = $asm.GetType('Orbit.Antigravity').GetMethod('ParseQuota').Invoke($null, @($agMap))
+        $labels = @($quota.Windows | ForEach-Object { $_.Group + ':' + $_.Label + ':' + $_.Minutes }) -join ','
+        if ($labels -ne 'Gemini:5h:300,Gemini:7d:10080,Claude:1h:60,Claude:5h:300,Claude:1d:1440') {
+            throw ('Quota order mismatch: ' + $labels)
+        }
+        Write-Output ('PASS Quota-order (' + $labels + ')')
+        Add-Type -AssemblyName PresentationCore, PresentationFramework, WindowsBase
+        $disp = [Activator]::CreateInstance($asm.GetType('Orbit.Display'))
+        $disp.Mode = [Enum]::Parse($asm.GetType('Orbit.AgentMode'), 'Both')
+        $disp.Page = 1
+        $disp.Gravity.Amount = $quota
+        if ($disp.AgQuotaGroup -ne 0) { throw 'Expected initial group 0' }
+        if ($disp.ToggleQuotaAt((New-Object System.Windows.Point 150, 100))) { throw 'Codex card should not toggle AG' }
+        if (-not $disp.OnQuotaCard((New-Object System.Windows.Point 150, 100))) { throw 'Codex card hit should stay on quota page' }
+        if ($disp.OnQuotaCard((New-Object System.Windows.Point 150, 42))) { throw 'Header click should not be treated as quota card' }
+        if (-not $disp.ToggleQuotaAt((New-Object System.Windows.Point 150, 190)) -or $disp.AgQuotaGroup -ne 1) { throw 'First AG click should switch to group 1' }
+        if (-not $disp.ToggleQuotaAt((New-Object System.Windows.Point 150, 190)) -or $disp.AgQuotaGroup -ne 0) { throw 'Second AG click should wrap to group 0' }
+        Write-Output 'PASS Quota-click-toggle'
+        $appInfo = $asm.GetType('Orbit.AppInfo')
+        $ver = [string]$appInfo.GetField('Version').GetValue($null)
+        $tag = [string]$appInfo.GetField('Tag').GetValue($null)
+        $fvi = [Diagnostics.FileVersionInfo]::GetVersionInfo($env:ORBIT_TEST_EXE)
+        if ($tag -ne ('v' + $ver) -or $fvi.ProductVersion -ne $ver -or $fvi.FileVersion -ne ($ver + '.0')) {
+            throw ('Version mismatch: tag=' + $tag + ' product=' + $fvi.ProductVersion + ' file=' + $fvi.FileVersion)
+        }
+        Write-Output ('PASS Version-metadata (' + $tag + ')')
     """], cwd=root, env=dict(os.environ, ORBIT_TEST_EXE=str(exe)), check=True)

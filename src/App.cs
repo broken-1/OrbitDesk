@@ -2,6 +2,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -24,7 +25,8 @@ namespace Orbit {
         public int Size {get;set;}
         public int Tiles {get;set;}
         public bool Positioned {get;set;}
-        public Preferences() { Size=288; Pinned=true; EdgeHide=true; }
+        public string Skin {get;set;}
+        public Preferences() { Size=288; Pinned=true; EdgeHide=true; Skin="planet"; }
         static readonly string folder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"OrbitDesk");
         static readonly string file=Path.Combine(folder,"settings.json");
         public static Preferences Load() {
@@ -51,7 +53,7 @@ namespace Orbit {
         readonly DispatcherTimer resetHint=new DispatcherTimer();
         readonly EventWaitHandle wake;
         RegisteredWaitHandle listener;
-        bool closed, scanning, moving;
+        bool closed, scanning, moving, checkingUpdate;
         long lastFrame;
         readonly DispatcherTimer idle=new DispatcherTimer { Interval=TimeSpan.FromSeconds(10) };
         Point origin,lastDrag;
@@ -60,11 +62,11 @@ namespace Orbit {
             AllowsTransparency=true, StaysOpen=true, Focusable=false
         };
         readonly TextBlock detailText=new TextBlock {
-            TextWrapping=TextWrapping.Wrap, Foreground=Brushes.White, FontSize=13,
-            LineHeight=20, MaxWidth=310, FontFamily=new FontFamily("Microsoft YaHei UI")
+            TextWrapping=TextWrapping.Wrap, Foreground=new SolidColorBrush(Color.FromRgb(236,240,252)), FontSize=12.5,
+            LineHeight=19, MaxWidth=280, FontFamily=new FontFamily("Segoe UI, Microsoft YaHei UI")
         };
         readonly ScrollViewer detailScroll=new ScrollViewer {
-            MaxHeight=280, VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+            MaxHeight=300, VerticalScrollBarVisibility=ScrollBarVisibility.Hidden,
             HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled
         };
         readonly DispatcherTimer hoverTimer=new DispatcherTimer { Interval=TimeSpan.FromMilliseconds(100) };
@@ -127,7 +129,7 @@ namespace Orbit {
 
         public Widget(EventWaitHandle signal) {
             wake=signal;
-            Title="星团 · "+view.Agent;
+            Title="星团 "+AppInfo.Tag+" · "+view.Agent;
             WindowStyle=WindowStyle.None;
             AllowsTransparency=true;
             Background=Brushes.Transparent;
@@ -155,21 +157,24 @@ namespace Orbit {
             };
             foldTimer.Tick+=(o,e)=> {
                 foldTimer.Stop();
-                if(IsVisible && !IsMouseOver && !IsMouseCaptured && !moving && (menu==null || !menu.IsOpen)) Fold();
+                if(IsVisible && !IsMouseOver && !IsMouseCaptured && !moving && !checkingUpdate &&
+                    string.IsNullOrEmpty(view.Hint) && (menu==null || !menu.IsOpen)) Fold();
             };
             details.PlacementTarget=view;
             detailScroll.Content=detailText;
             details.Child=new Border {
-                Background=new SolidColorBrush(Color.FromRgb(22,26,40)),
-                BorderBrush=new SolidColorBrush(Color.FromRgb(67,78,103)),
+                Margin=new Thickness(6),
+                Background=new LinearGradientBrush(Color.FromArgb(244,27,32,50),Color.FromArgb(244,17,21,34),90),
+                BorderBrush=new SolidColorBrush(Color.FromRgb(75,89,120)),
                 BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(12),
-                Padding=new Thickness(13,10,13,10),Child=detailScroll
+                Padding=new Thickness(12,9,12,9),Child=detailScroll
             };
             details.Child.MouseEnter+=(o,e)=>{ foldTimer.Stop(); idle.Stop(); };
             hoverTimer.Tick+=(o,e)=>CheckHover();
             PreviewMouseMove+=(o,e)=>{ if(!hoverTimer.IsEnabled) hoverTimer.Start(); };
             PreviewMouseDown+=(o,e)=>CloseDetail();
             Width=Height=Math.Max(200,Math.Min(520,settings.Size));
+            view.Skin=string.IsNullOrEmpty(settings.Skin)?"planet":settings.Skin;
             view.Tiles=new[]{0,1,2,4}.Contains(settings.Tiles)?settings.Tiles:0;
             Rect desktop=new Rect(SystemParameters.VirtualScreenLeft,SystemParameters.VirtualScreenTop,
                 SystemParameters.VirtualScreenWidth,SystemParameters.VirtualScreenHeight);
@@ -186,18 +191,19 @@ namespace Orbit {
             listener=ThreadPool.RegisterWaitForSingleObject(wake,(o,b)=>Dispatcher.BeginInvoke(new Action(Reveal)),null,-1,false);
             frame.Interval=TimeSpan.FromMilliseconds(40);
             frame.Tick+=(o,e)=> {
-                int ms=view.Folded?200:view.ShowingClock || view.Dual && view.Page==0?40:view.Page==1?850:view.Page==2 && view.Count==4?480:
-                    view.Data.Face==Mood.Sleep ? 95:39;
+                int ms=view.Folded?200:view.ShowingClock?40:view.Dual && view.Page==0?(view.DualBusy?40:95):
+                    view.Page==1?(IsMouseOver?80:850):view.Page==2 && view.Count==4?(IsMouseOver?80:480):view.Data.Face==Mood.Sleep?95:39;
                 if(elapsed.ElapsedMilliseconds-lastFrame>=ms) Render();
             };
             IsVisibleChanged+=(o,e)=> { if(IsVisible) frame.Start(); else frame.Stop(); };
             poll.Interval=TimeSpan.FromSeconds(1.5);
             poll.Tick+=(o,e)=>Tick();
-            resetHint.Interval=TimeSpan.FromSeconds(1.6);
-            resetHint.Tick+=(o,e)=> { resetHint.Stop(); view.Hint=""; Render(); };
+            resetHint.Interval=TimeSpan.FromSeconds(2.2);
+            resetHint.Tick+=(o,e)=> { resetHint.Stop(); view.Hint=""; Render(); ScheduleFold(); };
             Loaded+=(o,e)=>{ Snap(); Tick(); poll.Start(); frame.Start(); };
             Closed+=(o,e)=> {
                 closed=true;
+                if(navigation!=null) navigation.Cancel();
                 listener.Unregister(null);
                 hoverTimer.Stop(); CloseDetail();
                 foldTimer.Stop(); poll.Stop(); frame.Stop(); resetHint.Stop(); idle.Stop();
@@ -236,7 +242,8 @@ namespace Orbit {
         }
         void ScheduleFold() {
             foldTimer.Stop();
-            if(edge.HasValue && !view.Folded && settings.EdgeHide) foldTimer.Start();
+            if(edge.HasValue && !view.Folded && settings.EdgeHide && !checkingUpdate && string.IsNullOrEmpty(view.Hint))
+                foldTimer.Start();
         }
         void Snap() {
             edge=null;
@@ -282,6 +289,7 @@ namespace Orbit {
             settings.Positioned=true;
             settings.Size=(int)(view.Folded?expanded.Width:Width);
             settings.Tiles=view.Tiles;
+            settings.Skin=view.Skin;
             settings.Save();
         }
         void Resize(int size) {
@@ -320,19 +328,28 @@ namespace Orbit {
             view.InvalidateVisual();
         }
         void Message(string text) {
+            foldTimer.Stop();
             view.Hint=text;
             resetHint.Stop(); resetHint.Start();
             Render();
         }
         void SelectAgent(AgentMode mode) {
             if(view.Mode==mode) return;
+            bool clockTransition=view.Mode==AgentMode.Clock || mode==AgentMode.Clock;
             view.Mode=mode;
             view.FocusAg=mode==AgentMode.Antigravity;
             if(mode!=AgentMode.Both && mode!=AgentMode.Codex) view.Codex=new AgentState(false);
             if(mode!=AgentMode.Both && mode!=AgentMode.Antigravity) view.Gravity=new AgentState(true);
-            Title="星团 · "+view.Agent;
-            if(menu!=null) menu.IsOpen=false;
-            SwitchTo(0);
+            Title="星团 "+AppInfo.Tag+" · "+view.Agent;
+            if(clockTransition) {
+                if(menu!=null) menu.IsOpen=false;
+                SwitchTo(0);
+            } else {
+                CloseDetail();
+                view.Offset=Math.Min(view.Offset,view.Pages-1);
+                Topmost=!view.ShowingClock && settings.Pinned;
+                Render();
+            }
         }
         async Task ReadAgent(AgentState agent) {
             agent.CheckLogin();
@@ -370,31 +387,26 @@ namespace Orbit {
         void Refresh() {
             if(view.IsClock) return;
             if(view.Dual) {
-                RefreshAgent(view.Codex);
-                RefreshAgent(view.Gravity);
-            } else RefreshAgent(view.Current);
+                RefreshAgent(view.Codex,true);
+                RefreshAgent(view.Gravity,true);
+            } else RefreshAgent(view.Current,true);
         }
-        async void RefreshAgent(AgentState agent) {
-            if(agent.Refreshing) return;
+        async void RefreshAgent(AgentState agent,bool manual=false) {
             agent.CheckLogin();
+            bool started=agent.BeginQuotaRefresh(manual);
+            if(manual) Render();
+            if(!started) return;
             var stamp=agent.LoginStamp;
-            agent.Refreshing=true;
             Quota fresh=null;
             try { fresh=await Task.Run(()=>agent.IsAg?Antigravity.FetchQuota():Quota.Fetch()); } catch(Exception) {}
-            agent.Refreshing=false;
+            manual=agent.EndQuotaRefresh();
             if(closed || (agent!=view.Codex && agent!=view.Gravity)) return;
             agent.CheckLogin();
             if(stamp!=agent.LoginStamp) {
-                RefreshAgent(agent);
+                RefreshAgent(agent,manual);
                 return;
             }
-            agent.Amount=fresh;
-            int retry=agent.IsAg?10:30;
-            agent.NextRefresh=Clock.Now+(fresh==null || fresh.Windows.Count==0 ? retry : 120);
-            if(fresh!=null) {
-                foreach(Meter window in fresh.Windows)
-                    if(window.Valid && window.Reset>0) agent.NextRefresh=Math.Min(agent.NextRefresh,window.Reset+2);
-            }
+            agent.ApplyQuotaResult(fresh);
             Render();
         }
         void ResetIdle() {
@@ -408,7 +420,6 @@ namespace Orbit {
             Topmost=!view.ShowingClock && settings.Pinned;
             view.Hint="";
             view.Offset=0;
-            view.QuotaPage=0;
             ResetIdle();
             Render();
         }
@@ -417,11 +428,7 @@ namespace Orbit {
             CloseDetail();
             if(view.Page==2 && view.Offset+direction>=0 && view.Offset+direction<view.Pages) {
                 view.Offset+=direction; Render();
-            } else if(view.Page==1 && view.QuotaPage+direction>=0 && view.QuotaPage+direction<view.QuotaPages) {
-                view.QuotaPage+=direction;
-                Render();
-            }
-            else {
+            } else {
                 int next=view.Page+direction;
                 SwitchTo(next<Display.FirstPage?2:next>2?Display.FirstPage:next);
             }
@@ -459,16 +466,39 @@ namespace Orbit {
                 return;
             }
             if(view.ShowingClock) { SwitchTo(0); return; }
+            AgentState source;
+            var task=view.ConversationAt(new Point(x,y),out source);
+            if(task!=null) {
+                OpenAgent(source,task);
+                return;
+            }
+            if(view.Poster && view.Page==0) {
+                if(view.Dual) {
+                    var sourceAgent=y>=144?view.Gravity:view.Codex;
+                    view.FocusAg=sourceAgent.IsAg;
+                    double ly=sourceAgent.IsAg?y-148:y-33;
+                    if(ly<=26 && x>=150) SwitchTo(1);
+                    else if(ly>=78) SwitchTo(2);
+                    else OpenAgent(sourceAgent);
+                } else {
+                    if(y<=58 && x>=145) SwitchTo(1);
+                    else if(y>=210 && y<=248) SwitchTo(2);
+                    else OpenAgent(view.Current);
+                }
+                return;
+            }
             if(view.Dual && view.Page==0) {
                 view.FocusAg=x>=150;
                 if(y>=211) SwitchTo(1);
                 else if(y>=157) SwitchTo(2);
-                else OpenAgent();
+                else OpenAgent(view.Current);
                 return;
             }
-            if(y>228 && ((view.Page==2 && view.Pages>1) || (view.Page==1 && view.QuotaPages>1))) { Switch(x<150?-1:1); return; }
+            if(view.ToggleQuotaAt(new Point(x,y))) { Render(); return; }
+            if(view.OnQuotaCard(new Point(x,y))) return;
+            if(y>228 && view.Page==2 && view.Pages>1) { Switch(x<150?-1:1); return; }
             if(view.Page==0 && y>218) { SwitchTo(1); return; }
-            if(view.Page==0) OpenAgent();
+            if(view.Page==0) OpenAgent(view.Current);
             else SwitchTo(0);
         }
         [DllImport("user32.dll")]
@@ -478,18 +508,54 @@ namespace Orbit {
         [DllImport("user32.dll")]
         static extern bool ShowWindowAsync(IntPtr handle,int command);
 
-        void OpenAgent() {
+        internal static string CodexThreadLink(string id) {
+            Guid thread;
+            return Guid.TryParseExact(id,"D",out thread)?"codex://threads/"+thread.ToString("D"):null;
+        }
+        static string FindAntigravityExecutable() {
+            foreach(var process in Process.GetProcessesByName("Antigravity")) {
+                using(process) {
+                    try {
+                        string file=process.MainModule.FileName;
+                        if(!string.IsNullOrEmpty(file) && File.Exists(file)) return file;
+                    } catch(InvalidOperationException) {} catch(System.ComponentModel.Win32Exception) {}
+                }
+            }
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Programs","antigravity","Antigravity.exe");
+        }
+        CancellationTokenSource navigation;
+        async void OpenAgent(AgentState source,Job target=null) {
             details.IsOpen=false;
-            IntPtr handle=AgentWindows.Find(view.IsAntigravity);
+            if(navigation!=null) navigation.Cancel();
+            if(target!=null && !source.IsAg) {
+                string link=CodexThreadLink(target.Id);
+                if(link!=null) {
+                    try {
+                        Process.Start(new ProcessStartInfo(link) { UseShellExecute=true });
+                        return;
+                    } catch(System.ComponentModel.Win32Exception) {}
+                }
+            }
+            IntPtr handle=AgentWindows.Find(source.IsAg);
             if(handle!=IntPtr.Zero) {
                 if(IsIconic(handle)) ShowWindowAsync(handle,9);
-                if(SetForegroundWindow(handle)) return;
+                bool activated=SetForegroundWindow(handle);
+                if(activated && (target==null || !source.IsAg)) return;
             }
-            if(view.IsAntigravity) {
-                string path=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "Programs","antigravity","Antigravity.exe");
-                try { Process.Start(new ProcessStartInfo(path) { UseShellExecute=true }); }
-                catch(System.ComponentModel.Win32Exception) { Message("无法打开 Antigravity"); }
+            if(source.IsAg) {
+                if(handle==IntPtr.Zero || target==null) {
+                    string path=FindAntigravityExecutable();
+                    try { Process.Start(new ProcessStartInfo(path) { UseShellExecute=true }); }
+                    catch(System.ComponentModel.Win32Exception) { Message("无法打开 Antigravity"); return; }
+                }
+                if(target==null) return;
+                using(var request=new CancellationTokenSource()) {
+                    navigation=request;
+                    bool opened=await Task.Run(()=>ConversationNavigation.OpenAntigravity(target.Id,request.Token));
+                    if(navigation==request) navigation=null;
+                    if(!closed && !opened && !request.IsCancellationRequested) Message("请展开反重力侧边栏后重试");
+                }
                 return;
             }
             try {
@@ -528,6 +594,43 @@ namespace Orbit {
                 catch(Exception) { Reveal(); Message("无法更改开机自启设置"); }
             },enabled);
         }
+        static bool ParseVersion(string raw,out Version parsed) {
+            parsed=null;
+            if(string.IsNullOrWhiteSpace(raw)) return false;
+            string clean=raw.Trim().TrimStart('v','V').Split('-')[0];
+            Version v;
+            if(!Version.TryParse(clean,out v)) return false;
+            parsed=new Version(v.Major,v.Minor,Math.Max(0,v.Build),Math.Max(0,v.Revision));
+            return true;
+        }
+        static string FetchLatestTag() {
+            ServicePointManager.SecurityProtocol|=SecurityProtocolType.Tls12;
+            var request=WebRequest.CreateHttp(AppInfo.LatestReleaseApi);
+            request.UserAgent="OrbitDesk/"+AppInfo.Version;
+            request.Timeout=request.ReadWriteTimeout=5000;
+            using(var reply=request.GetResponse())
+            using(var reader=new StreamReader(reply.GetResponseStream())) {
+                var data=new JavaScriptSerializer().Deserialize<System.Collections.Generic.Dictionary<string,object>>(reader.ReadToEnd());
+                return Convert.ToString(Quota.Get(data,"tag_name"));
+            }
+        }
+        async void CheckUpdate() {
+            if(checkingUpdate) return;
+            checkingUpdate=true;
+            Reveal();
+            Message("检查更新中…");
+            string latest=null;
+            try { latest=await Task.Run(()=>FetchLatestTag()); } catch(Exception) {}
+            checkingUpdate=false;
+            if(closed) return;
+            Version current,remote;
+            if(string.IsNullOrWhiteSpace(latest) || !ParseVersion(AppInfo.Version,out current) || !ParseVersion(latest,out remote)) {
+                Message("检查更新失败");
+                return;
+            }
+            if(remote>current) Message("发现新版本 "+latest);
+            else Message("已是最新版 "+AppInfo.Tag);
+        }
         void OpenMenu() {
             CloseDetail();
             if(menu!=null && menu.IsOpen) return;
@@ -543,7 +646,7 @@ namespace Orbit {
                     },view.Tiles==count));
                 }
                 menu.Items.Add(cards);
-                menu.Items.Add(ActionItem("刷新额度     F5",()=>{ Reveal(); SwitchTo(1); Refresh(); }));
+                menu.Items.Add(ActionItem("刷新额度     F5",()=>{ Reveal(); Refresh(); }));
                 menu.Items.Add(new Separator());
             }
             var sizes=new MenuItem { Header="大小  ·  Ctrl + 滚轮" };
@@ -552,6 +655,10 @@ namespace Orbit {
                 sizes.Items.Add(ActionItem(n+" × "+n,()=>Resize(n),(view.Folded?expanded.Width:Width)==n));
             }
             menu.Items.Add(sizes);
+            var skins=new MenuItem { Header="皮肤" };
+            skins.Items.Add(ActionItem("星团经典",()=>{ view.Skin="planet"; Save(); Render(); },!view.Poster));
+            skins.Items.Add(ActionItem("极简大字",()=>{ view.Skin="poster"; Save(); Render(); },view.Poster));
+            menu.Items.Add(skins);
             if(!view.ShowingClock) {
                 menu.Items.Add(ActionItem("窗口置顶",()=>{
                     settings.Pinned=!settings.Pinned;
@@ -568,6 +675,19 @@ namespace Orbit {
             menu.Items.Add(StartupItem());
             if(IsVisible) menu.Items.Add(ActionItem("收起到托盘",Hide));
             menu.Items.Add(new Separator());
+            var versionMenu=new MenuItem { Header="版本  "+AppInfo.Tag };
+            versionMenu.Items.Add(ActionItem("复制版本与路径",()=>{
+                try {
+                    Clipboard.SetText("星团 OrbitDesk "+AppInfo.Tag+"\r\n"+Forms.Application.ExecutablePath);
+                    Reveal(); Message("已复制 "+AppInfo.Tag);
+                } catch(Exception) { Reveal(); Message("复制失败"); }
+            }));
+            versionMenu.Items.Add(ActionItem("检查更新",CheckUpdate));
+            versionMenu.Items.Add(ActionItem("打开发布页",()=>{
+                try { Process.Start(new ProcessStartInfo(AppInfo.ReleasesUrl) { UseShellExecute=true }); }
+                catch(System.ComponentModel.Win32Exception) { Reveal(); Message("无法打开浏览器"); }
+            }));
+            menu.Items.Add(versionMenu);
             menu.Items.Add(ActionItem("退出星团",Close));
             idle.Stop();
             menu.Closed+=(o,e)=>{ ResetIdle(); ScheduleFold(); };
@@ -614,7 +734,8 @@ namespace Orbit {
             if(agents.Count>0) EnumWindows((hwnd,context)=>{
                 int id;
                 GetWindowThreadProcessId(hwnd,out id);
-                if(!agents.ContainsKey(id) || !IsWindowVisible(hwnd) || GetWindowTextLength(hwnd)==0) return true;
+                if(!agents.ContainsKey(id) || !IsWindowVisible(hwnd)) return true;
+                if(GetWindowTextLength(hwnd)==0) return true;
                 found|=agents[id]?AgentMode.Antigravity:AgentMode.Codex;
                 result=hwnd;
                 return !filter.HasValue && found!=AgentMode.Both;
